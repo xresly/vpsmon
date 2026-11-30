@@ -48,6 +48,14 @@ var funcMap = template.FuncMap{
 		}
 		return p
 	},
+	// dle dereferences a *int days-left value; nil becomes a huge
+	// number so template comparisons simply never trigger.
+	"dle": func(p *int) int {
+		if p == nil {
+			return 1 << 30
+		}
+		return *p
+	},
 	"ago": func(t time.Time) string {
 		if t.IsZero() {
 			return "-"
@@ -78,15 +86,40 @@ nav a{color:#9aa4b2;text-decoration:none;font-size:15px;padding:6px 10px;border-
 nav a.act{color:#fff;background:#2563eb}
 nav form{margin-left:auto}
 nav button{background:none;border:0;color:#9aa4b2;cursor:pointer;font-size:14px}
-table{border-collapse:collapse;width:100%;background:#1a222c;border-radius:10px;overflow:hidden}
-th,td{padding:10px 12px;text-align:left;font-size:14px;border-bottom:1px solid #26303c;white-space:nowrap}
-th{color:#9aa4b2;font-weight:600;background:#151d26}
-tr:last-child td{border-bottom:0}
 .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px}
 .on{background:#22c55e}.off{background:#ef4444}
-.bar{width:130px;height:8px;background:#26303c;border-radius:4px;display:inline-block;vertical-align:middle;margin-right:8px}
+.bar{height:8px;background:#26303c;border-radius:4px;display:block;overflow:hidden}
 .bar>i{display:block;height:100%;border-radius:4px;background:#2563eb}
 .bar>i.warn{background:#f59e0b}.bar>i.bad{background:#ef4444}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(350px,100%),1fr));gap:16px}
+.node{background:linear-gradient(180deg,#1d2836,#1a222c);border:1px solid #2a3646;border-radius:14px;padding:18px;box-shadow:0 4px 16px rgba(0,0,0,.28)}
+.node.off{opacity:.72}
+.nhead{display:flex;align-items:flex-start;gap:8px}
+.nname{font-size:17px;font-weight:700}
+.nmeta{color:#9aa4b2;font-size:12px;margin-top:3px;word-break:break-all}
+.nhead form{margin-left:auto}
+.nhead .delbtn{margin-top:0}
+.big{font-size:31px;font-weight:700;margin:16px 0 0;line-height:1.15}
+.big small{font-size:13px;color:#9aa4b2;font-weight:400;margin-left:4px}
+.pbar{height:10px;background:#26303c;border-radius:5px;overflow:hidden;margin:12px 0 7px}
+.pbar>i{display:block;height:100%;border-radius:5px;background:linear-gradient(90deg,#2563eb,#38bdf8)}
+.pbar>i.warn{background:linear-gradient(90deg,#d97706,#f59e0b)}
+.pbar>i.bad{background:linear-gradient(90deg,#dc2626,#f87171)}
+.prow{display:flex;justify-content:space-between;gap:10px;font-size:13px;color:#9aa4b2}
+.prow b{color:#e6e6e6;font-weight:600}
+.stats{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:15px}
+.stat{background:#131b24;border:1px solid #232d38;border-radius:10px;padding:9px 11px;min-width:0}
+.stat .k{font-size:11px;color:#9aa4b2;margin-bottom:3px;white-space:nowrap}
+.stat .v{font-size:16px;font-weight:700;white-space:nowrap}
+.stat .s{font-size:11px;color:#9aa4b2;margin-top:2px;white-space:nowrap}
+.meters{margin-top:15px;display:grid;gap:9px}
+.meter{display:grid;grid-template-columns:32px 1fr 46px;align-items:center;gap:9px;font-size:12px;color:#9aa4b2}
+.meter .mv{color:#e6e6e6;text-align:right;font-size:12px}
+.nfoot{display:flex;flex-wrap:wrap;gap:5px 16px;margin-top:15px;padding-top:12px;border-top:1px solid #232d38;font-size:12px;color:#9aa4b2}
+.nfoot b{color:#cbd5e1;font-weight:600}
+.badge{display:inline-block;padding:0 8px;border-radius:99px;font-size:11px;line-height:19px;background:#14532d;color:#bbf7d0;margin-left:5px;vertical-align:1px}
+.badge.warnb{background:#713f12;color:#fde68a}
+.badge.badb{background:#7f1d1d;color:#fecaca}
 small{color:#9aa4b2}
 .card{background:#1a222c;border-radius:10px;padding:18px;max-width:640px}
 label{display:block;font-size:13px;color:#9aa4b2;margin:12px 0 4px}
@@ -108,17 +141,10 @@ nav{gap:4px;margin-bottom:14px}
 nav a{font-size:14px;padding:9px 10px}
 nav button{font-size:14px;padding:9px 6px}
 .card{padding:14px}
-.bar{width:84px;margin-right:6px}
-table,tbody,tr,td{display:block;width:100%;box-sizing:border-box}
-table{background:none;border-radius:0;overflow:visible}
-table>tbody>tr:first-child{display:none}
-tbody>tr{background:#1a222c;border-radius:10px;padding:8px 14px;margin-bottom:12px}
-td{display:block;padding:7px 0;font-size:14px;white-space:normal;text-align:right;border-bottom:1px solid #232d38;overflow:hidden}
-tr>td:last-child{border-bottom:0}
-td::before{content:attr(data-label);float:left;color:#9aa4b2;font-size:12px;padding-top:2px}
-td:first-child{text-align:left;padding:9px 0}
-td:first-child::before{content:none}
-td:first-child strong{font-size:16px}
+.node{padding:15px}
+.big{font-size:27px}
+.stats{gap:8px}
+.stat .v{font-size:14px}
 }
 `
 
@@ -178,27 +204,41 @@ var dashTmpl = template.Must(template.New("dash").Funcs(funcMap).Parse(`
 <h1>VPS 监控</h1>
 <div class="sub">页面每 60 秒自动刷新 · 单位 G（小于 1 G 显示为 M）{{if not .ServerEnabled}} · 服务端未启用{{end}}{{if not .ClientEnabled}} · 本机客户端未启用{{end}}</div>
 {{if and (not .ServerEnabled) (not .ClientEnabled)}}<div class="card hint">服务端与客户端都未启用。去 <a href="/server" style="color:#93c5fd">服务端</a> 打开汇总，或去 <a href="/client" style="color:#93c5fd">客户端</a> 把本机接入一台服务端。</div>{{end}}
-<table>
-<tr><th>节点</th><th>状态</th><th>CPU</th><th>内存</th><th>磁盘</th><th>本周期流量（已用 / 配额）</th><th>剩余</th><th>过去 5 分钟</th><th>累计</th><th>下次重置</th><th>到期</th><th>最后汇报</th></tr>
+<div class="grid">
 {{range .Nodes}}
-<tr>
-<td><strong>{{.Report.Node}}</strong>{{if .Self}} <small>(本机)</small>{{end}}<br><small>{{.Report.Hostname}} · {{.Report.OS}}</small><form method="post" action="/nodes/delete" onsubmit="return confirm('从看板删除节点 {{.Report.Node}}？客户端不受影响，下次上报后会重新出现。')"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="node" value="{{.Report.Node}}"><button type="submit" class="delbtn">删除</button></form></td>
-<td data-label="状态">{{if .Online}}<span class="dot on"></span>在线{{else}}<span class="dot off"></span>离线{{end}}</td>
-<td data-label="CPU">{{pct .Report.CPUPct}}<br><small>5 分钟均值 {{pct .Report.CPUPct5m}}</small></td>
-<td data-label="内存">{{gu .Report.MemUsedG}} / {{gu .Report.MemTotalG}}<br><small>{{pct .Report.MemPct}}</small></td>
-<td data-label="磁盘">{{gu .Report.DiskUsedG}} / {{gu .Report.DiskTotalG}}<br><small>{{pct .Report.DiskPct}}</small></td>
-<td data-label="本周期流量"><span class="bar"><i style="width:{{barpct .Report.Traffic.CycleUsedG .Report.Traffic.QuotaG}}%" class="{{if gt (barpct .Report.Traffic.CycleUsedG .Report.Traffic.QuotaG) 95.0}}bad{{else if gt (barpct .Report.Traffic.CycleUsedG .Report.Traffic.QuotaG) 80.0}}warn{{end}}"></i></span>{{gu .Report.Traffic.CycleUsedG}} / {{gu .Report.Traffic.QuotaG}}</td>
-<td data-label="剩余">{{gu .Report.Traffic.RemainingG}}</td>
-<td data-label="过去 5 分钟">{{gu .Report.Traffic.Last5mG}}</td>
-<td data-label="累计">{{gu .Report.Traffic.TotalG}}</td>
-<td data-label="下次重置">{{if .Report.Traffic.NextReset}}{{.Report.Traffic.NextReset}}<br><small>每 30 天</small>{{else}}-{{end}}</td>
-<td data-label="到期">{{if .Report.Traffic.Expiry}}{{.Report.Traffic.Expiry}}{{if .Report.Traffic.DaysLeft}}<br><small>剩 {{.Report.Traffic.DaysLeft}} 天</small>{{end}}{{else}}-{{end}}</td>
-<td data-label="最后汇报">{{ago .ReceivedAt}}</td>
-</tr>
+<div class="node{{if not .Online}} off{{end}}">
+<div class="nhead">
+<div>
+<div class="nname"><span class="dot {{if .Online}}on{{else}}off{{end}}"></span>{{.Report.Node}}{{if .Self}} <small style="color:#9aa4b2;font-size:12px">(本机)</small>{{end}}</div>
+<div class="nmeta">{{.Report.Hostname}} · {{.Report.OS}}</div>
+</div>
+<form method="post" action="/nodes/delete" onsubmit="return confirm('从看板删除节点 {{.Report.Node}}？客户端不受影响，下次上报后会重新出现。')"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="node" value="{{.Report.Node}}"><button type="submit" class="delbtn">删除</button></form>
+</div>
+<div class="big">{{gu .Report.Traffic.RemainingG}}<small>剩余流量</small></div>
+<div class="pbar"><i style="width:{{barpct .Report.Traffic.CycleUsedG .Report.Traffic.QuotaG}}%" class="{{if gt (barpct .Report.Traffic.CycleUsedG .Report.Traffic.QuotaG) 95.0}}bad{{else if gt (barpct .Report.Traffic.CycleUsedG .Report.Traffic.QuotaG) 80.0}}warn{{end}}"></i></div>
+<div class="prow"><span>本周期已用 <b>{{gu .Report.Traffic.CycleUsedG}}</b> / {{gu .Report.Traffic.QuotaG}}</span><span>已用 <b>{{pct (barpct .Report.Traffic.CycleUsedG .Report.Traffic.QuotaG)}}</b></span></div>
+<div class="stats">
+<div class="stat"><div class="k">今日流量</div><div class="v">{{gu .Report.Traffic.TodayG}}</div><div class="s">↓ {{gu .Report.Traffic.TodayRXG}} · ↑ {{gu .Report.Traffic.TodayTXG}}</div></div>
+<div class="stat"><div class="k">过去 5 分钟</div><div class="v">{{gu .Report.Traffic.Last5mG}}</div><div class="s">↓ {{gu .Report.Traffic.Last5mRXG}} · ↑ {{gu .Report.Traffic.Last5mTXG}}</div></div>
+<div class="stat"><div class="k">累计流量</div><div class="v">{{gu .Report.Traffic.TotalG}}</div><div class="s">本机累计计数</div></div>
+</div>
+<div class="meters">
+<div class="meter"><span>CPU</span><span class="bar"><i style="width:{{printf "%.0f" .Report.CPUPct}}%" class="{{if gt .Report.CPUPct 95.0}}bad{{else if gt .Report.CPUPct 80.0}}warn{{end}}"></i></span><span class="mv">{{pct .Report.CPUPct}}</span></div>
+<div class="meter"><span>内存</span><span class="bar"><i style="width:{{printf "%.0f" .Report.MemPct}}%" class="{{if gt .Report.MemPct 95.0}}bad{{else if gt .Report.MemPct 80.0}}warn{{end}}"></i></span><span class="mv">{{pct .Report.MemPct}}</span></div>
+<div class="meter"><span>磁盘</span><span class="bar"><i style="width:{{printf "%.0f" .Report.DiskPct}}%" class="{{if gt .Report.DiskPct 95.0}}bad{{else if gt .Report.DiskPct 80.0}}warn{{end}}"></i></span><span class="mv">{{pct .Report.DiskPct}}</span></div>
+</div>
+<div class="nfoot">
+<span>下次重置 <b>{{if .Report.Traffic.NextReset}}{{.Report.Traffic.NextReset}}{{else}}-{{end}}</b></span>
+<span>到期 <b>{{if .Report.Traffic.Expiry}}{{.Report.Traffic.Expiry}}{{else}}-{{end}}</b>{{if .Report.Traffic.DaysLeft}}<span class="badge {{if le (dle .Report.Traffic.DaysLeft) 7}}badb{{else if le (dle .Report.Traffic.DaysLeft) 30}}warnb{{end}}">剩 {{dle .Report.Traffic.DaysLeft}} 天</span>{{end}}</span>
+<span>汇报 <b>{{ago .ReceivedAt}}</b></span>
+<span>内存 <b>{{gu .Report.MemUsedG}} / {{gu .Report.MemTotalG}}</b></span>
+<span>磁盘 <b>{{gu .Report.DiskUsedG}} / {{gu .Report.DiskTotalG}}</b></span>
+</div>
+</div>
 {{else}}
-<tr><td colspan="12">暂无节点汇报</td></tr>
+<div class="card hint">暂无节点汇报</div>
 {{end}}
-</table>
+</div>
 <script>setTimeout(function(){location.reload()}, 60000)</script>`))
 
 func renderDashboard(w http.ResponseWriter, s *session, d dashboardData) {
@@ -231,7 +271,7 @@ var clientTmpl = template.Must(template.New("client").Funcs(funcMap).Parse(`
 <div class="card" style="margin-bottom:18px">
 <div>状态：{{if .Running}}<span class="dot on"></span>运行中{{else}}<span class="dot off"></span>未运行{{end}}
 {{if .Last}} · 最近汇报 {{timef .LastAt}}{{if .LastError}} · <span style="color:#fca5a5">失败：{{.LastError}}</span>{{end}}<br>
-本周期已用 {{gu .Last.Traffic.CycleUsedG}} / {{gu .Last.Traffic.QuotaG}} · 剩余 {{gu .Last.Traffic.RemainingG}} · 累计 {{gu .Last.Traffic.TotalG}}{{end}}</div>
+本周期已用 {{gu .Last.Traffic.CycleUsedG}} / {{gu .Last.Traffic.QuotaG}} · 剩余 {{gu .Last.Traffic.RemainingG}} · 今日 {{gu .Last.Traffic.TodayG}} · 累计 {{gu .Last.Traffic.TotalG}}{{end}}</div>
 </div>
 <form method="post" action="/client" class="card">
 <input type="hidden" name="csrf" value="{{.CSRF}}">

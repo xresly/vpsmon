@@ -25,6 +25,9 @@ type TrafficReport struct {
 	Last5mRXG       float64 `json:"last5m_rx_g"`
 	Last5mTXG       float64 `json:"last5m_tx_g"`
 	Last5mWindowSec int     `json:"last5m_window_sec"`
+	TodayG          float64 `json:"today_g"` // counted since local midnight, combined per traffic_mode
+	TodayRXG        float64 `json:"today_rx_g"`
+	TodayTXG        float64 `json:"today_tx_g"`
 	TotalG          float64 `json:"total_g"` // lifetime counted, combined
 	NextReset       string  `json:"next_reset"`
 	Expiry          string  `json:"expiry"`
@@ -71,6 +74,9 @@ type agentState struct {
 	CfgNextReset string   `json:"cfg_next_reset"`
 	CycleStartRX uint64   `json:"cycle_start_rx"`
 	CycleStartTX uint64   `json:"cycle_start_tx"`
+	DayKey       string   `json:"day_key"`      // local date ("2006-01-02") the day baseline belongs to
+	DayStartRX   uint64   `json:"day_start_rx"` // LifeRX at the first sample of DayKey
+	DayStartTX   uint64   `json:"day_start_tx"` // LifeTX at the first sample of DayKey
 
 	// ResetAdvanced is set by sample() when a rollover pushed
 	// NextReset forward; the runner persists it to the config.
@@ -172,6 +178,16 @@ func (a *agentState) sample(cfg *ClientConfig, now time.Time) {
 		a.BootID = boot
 	}
 	a.LastRawRX, a.LastRawTX = raw.RX, raw.TX
+
+	// Day accounting: baseline the lifetime counters at the first
+	// sample of each local day; "today" is the delta since then.
+	// (The at-most-one-sample-interval straddling midnight is
+	// attributed to the previous day.)
+	if dk := now.Format("2006-01-02"); a.DayKey != dk {
+		a.DayKey = dk
+		a.DayStartRX = a.LifeRX
+		a.DayStartTX = a.LifeTX
+	}
 
 	// Reset schedule: traffic runs in fixed 30-day cycles. The
 	// config's next_reset is the authoritative schedule — adopt it
@@ -305,12 +321,17 @@ func (a *agentState) buildReport(cfg *ClientConfig, now time.Time) Report {
 			rep.DiskPct = float64(used) / float64(tot) * 100
 		}
 	}
+	todayRX := a.LifeRX - a.DayStartRX
+	todayTX := a.LifeTX - a.DayStartTX
 	nextReset := a.NextReset
 	tr := TrafficReport{
 		QuotaG:          cfg.QuotaG,
 		CycleUsedG:      cycleUsedB / bytesPerG,
 		CycleRXG:        float64(cycleRX) / bytesPerG,
 		CycleTXG:        float64(cycleTX) / bytesPerG,
+		TodayG:          float64(combined(todayRX, todayTX, mode)) / bytesPerG,
+		TodayRXG:        float64(todayRX) / bytesPerG,
+		TodayTXG:        float64(todayTX) / bytesPerG,
 		Last5mG:         float64(combined(dRX, dTX, mode)) / bytesPerG,
 		Last5mRXG:       float64(dRX) / bytesPerG,
 		Last5mTXG:       float64(dTX) / bytesPerG,
