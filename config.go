@@ -82,10 +82,10 @@ func (c *AppConfig) applyDefaults() {
 		c.Web.Username = "admin"
 	}
 	if c.Client.SampleIntervalSec <= 0 {
-		c.Client.SampleIntervalSec = 30
+		c.Client.SampleIntervalSec = 15
 	}
 	if c.Client.ReportIntervalSec <= 0 {
-		c.Client.ReportIntervalSec = 60
+		c.Client.ReportIntervalSec = 15
 	}
 	if c.Client.TrafficMode == "" {
 		c.Client.TrafficMode = "both"

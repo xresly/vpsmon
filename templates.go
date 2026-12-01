@@ -202,7 +202,7 @@ type dashboardData struct {
 
 var dashTmpl = template.Must(template.New("dash").Funcs(funcMap).Parse(`
 <h1>VPS 监控</h1>
-<div class="sub">页面每 60 秒自动刷新 · 单位 G（小于 1 G 显示为 M）{{if not .ServerEnabled}} · 服务端未启用{{end}}{{if not .ClientEnabled}} · 本机客户端未启用{{end}}</div>
+<div class="sub">页面每 30 秒自动刷新 · 单位 G（小于 1 G 显示为 M）{{if not .ServerEnabled}} · 服务端未启用{{end}}{{if not .ClientEnabled}} · 本机客户端未启用{{end}}</div>
 {{if and (not .ServerEnabled) (not .ClientEnabled)}}<div class="card hint">服务端与客户端都未启用。去 <a href="/server" style="color:#93c5fd">服务端</a> 打开汇总，或去 <a href="/client" style="color:#93c5fd">客户端</a> 把本机接入一台服务端。</div>{{end}}
 <div class="grid">
 {{range .Nodes}}
@@ -239,7 +239,7 @@ var dashTmpl = template.Must(template.New("dash").Funcs(funcMap).Parse(`
 <div class="card hint">暂无节点汇报</div>
 {{end}}
 </div>
-<script>setTimeout(function(){location.reload()}, 60000)</script>`))
+<script>setTimeout(function(){location.reload()}, 30000)</script>`))
 
 func renderDashboard(w http.ResponseWriter, s *session, d dashboardData) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
