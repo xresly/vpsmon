@@ -1,0 +1,59 @@
+# vpsmon 发版流水线：推一个 v* 格式的 tag（如 v1.6.0）即自动
+# 跑测试、交叉编译 amd64 / arm64 两个二进制、生成 GitHub Release
+# 并把两个二进制和 SHA256SUMS.txt 作为附件上传。
+#
+# 附件名与 install.sh 的下载地址保持一致：
+#   https://github.com/xresly/vpsmon/releases/download/<tag>/vpsmon-linux-amd64
+#   https://github.com/xresly/vpsmon/releases/download/<tag>/vpsmon-linux-arm64
+# 公开仓库的 Actions 不收费；私有仓库每月有 2000 分钟免费额度，
+# 一次发版约 2-3 分钟 Linux runner 时间。
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+
+      - name: Check formatting
+        run: |
+          test -z "$(gofmt -l .)"
+
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Build binaries
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          sed -i "s/^const version = \".*\"/const version = \"$VERSION\"/" main.go
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o vpsmon-linux-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o vpsmon-linux-arm64 .
+          ./vpsmon-linux-amd64 version
+          sha256sum vpsmon-linux-amd64 vpsmon-linux-arm64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            vpsmon-linux-amd64 vpsmon-linux-arm64 SHA256SUMS.txt
