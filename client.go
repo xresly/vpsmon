@@ -385,6 +385,7 @@ func sendReport(cfg *ClientConfig, rep Report) error {
 type agentStatus struct {
 	mu           sync.RWMutex
 	Running      bool
+	gen          uint64 // generation of the agent that currently owns Running
 	LastReportAt time.Time
 	LastError    string
 	LastReport   *Report
@@ -409,9 +410,25 @@ func (s *agentStatus) snapshot() (running bool, lastAt time.Time, lastErr string
 	return s.Running, s.LastReportAt, s.LastError, s.LastReport
 }
 
-func (s *agentStatus) setRunning(v bool) {
+// startGen marks the status running on behalf of agent generation g.
+func (s *agentStatus) startGen(g uint64) {
 	s.mu.Lock()
-	s.Running = v
+	s.gen = g
+	s.Running = true
+	s.mu.Unlock()
+}
+
+// stopGen marks the status stopped, but only if generation g is still
+// the current one. When the agent is restarted, the old agent's exit
+// runs after the new agent has already started; without this guard the
+// old agent's deferred stop would clobber the new agent's running flag
+// and the status would stick on "not running" while reports keep
+// flowing.
+func (s *agentStatus) stopGen(g uint64) {
+	s.mu.Lock()
+	if s.gen == g {
+		s.Running = false
+	}
 	s.mu.Unlock()
 }
 
@@ -420,9 +437,9 @@ func (s *agentStatus) setRunning(v bool) {
 // node even when it reports to a remote server. onAdvance, when non-nil,
 // is called with the new next-reset moment after a cycle rollover so
 // the caller can persist it back to the config.
-func runAgent(ctx context.Context, cfg ClientConfig, stateFile string, status *agentStatus, selfSink func(Report), onAdvance func(string)) {
-	status.setRunning(true)
-	defer status.setRunning(false)
+func runAgent(ctx context.Context, cfg ClientConfig, stateFile string, status *agentStatus, gen uint64, selfSink func(Report), onAdvance func(string)) {
+	status.startGen(gen)
+	defer status.stopGen(gen)
 
 	now := time.Now()
 	state, err := loadState(stateFile)

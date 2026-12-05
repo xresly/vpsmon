@@ -136,6 +136,7 @@ type App struct {
 	agentMu     sync.Mutex
 	agent       *agentStatus
 	agentCancel context.CancelFunc
+	agentGen    uint64
 
 	selfMu sync.RWMutex
 	self   *nodeEntry
@@ -197,8 +198,10 @@ func (a *App) applyClient() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.agentCancel = cancel
+	a.agentGen++
+	gen := a.agentGen
 	stateFile := cfg.StateFile
-	go runAgent(ctx, cc, stateFile, a.agent, func(rep Report) {
+	go runAgent(ctx, cc, stateFile, a.agent, gen, func(rep Report) {
 		a.selfMu.Lock()
 		a.self = &nodeEntry{Report: rep, ReceivedAt: time.Now(), Self: true, Online: true}
 		a.selfMu.Unlock()
