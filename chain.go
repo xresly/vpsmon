@@ -7,28 +7,35 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// ---------- traffic chain ("流量链") ----------
+// ---------- traffic chain ("流量链"): client engine ----------
 //
 // Several vpsmon nodes form a ring and pass a generated data stream
-// around it for a fixed duration at a fixed rate, so every node on
-// the ring spends both download and upload traffic. The panel (see
-// chainserver.go) creates a session and hands each member its task
-// inside the ordinary /api/report response — no new inbound channel
-// to the server is needed. This file is the client-side engine.
+// around it, so every node on the ring spends both download and
+// upload traffic. The panel (see chainserver.go) creates sessions
+// and hands each member its tasks inside the ordinary /api/report
+// response — no new inbound channel to the server is needed.
 //
-// Data flows one way around the ring in chainStreams parallel TCP
-// streams. members[0] is the initiator: at start_at it dials the
-// next hop, generates data at the session rate for duration_sec and
-// closes; every other node accepts streams from the previous hop,
-// forwards them onward (rate limited per stream) and the initiator
-// discards what comes back from the last hop. A node therefore
-// receives rate*duration bytes and sends rate*duration bytes.
+// A node may take part in several sessions at once. All of them
+// share one TCP listener: the stream handshake carries the session
+// id, and the accept loop demultiplexes streams to the owning
+// session's run. Within a session, data flows one way around the
+// ring in chainStreams parallel streams: members[0] (the
+// initiator) generates at the session rate, relays forward what
+// arrives, and the initiator discards what comes back.
+//
+// Sessions support pause/resume. The duration counts ACTIVE
+// transmission time only: the server tracks the accumulated active
+// time and hands each running interval a deadline. A task says
+// desired=running (with deadline_unix) or desired=paused; the
+// engine starts or suspends the session's current segment
+// accordingly, keeping the byte counters across segments.
 
 const chainStreams = 4
 
@@ -40,13 +47,17 @@ const (
 	chainMaxRateMbps     = 1000.0
 	chainMaxDurationSec  = 86400
 	chainDialRetryWindow = 60 * time.Second
-	// chainGraceSec is how long after the nominal end a session may
-	// still be draining before the engine gives up on it.
+	// chainGraceSec is how long after the current interval's
+	// deadline a running session may still be draining before the
+	// engine gives up on it.
 	chainGraceSec = 120
+	// chainRetention is how long a done/failed run stays in the
+	// report list before the manager drops it.
+	chainRetention = 10 * time.Minute
 )
 
-// chainTask is one node's assignment, delivered by the server inside
-// the /api/report response under the key "chain".
+// chainTask is one node's assignment for one session, delivered by
+// the server inside the /api/report response under "chain_tasks".
 type chainTask struct {
 	SessionID   string  `json:"session_id"`
 	Token       string  `json:"token"`
@@ -55,12 +66,18 @@ type chainTask struct {
 	StartAt     string  `json:"start_at"` // RFC3339
 	IsInitiator bool    `json:"is_initiator"`
 	NextAddr    string  `json:"next_addr"` // dial address of the next ring member
+	Desired     string  `json:"desired"`   // "running" | "paused"
+	// DeadlineUnix is the end of the current running interval as
+	// Unix seconds (start/resume moment + remaining active time);
+	// 0 when the session is paused.
+	DeadlineUnix int64 `json:"deadline_unix"`
 }
 
-// chainStatus is the node's chain state as carried in every Report.
+// chainStatus is one session's state on this node, as carried in
+// every Report (the report's chain field is a list of these).
 type chainStatus struct {
 	SessionID string  `json:"session_id"`
-	State     string  `json:"state"` // idle|scheduled|running|done|failed|stopped
+	State     string  `json:"state"` // scheduled|running|paused|done|failed
 	RXG       float64 `json:"rx_g"`
 	TXG       float64 `json:"tx_g"`
 	Error     string  `json:"error,omitempty"`
@@ -70,9 +87,9 @@ type chainStatus struct {
 // to be just {"ok":true} and the client ignored the body; the chain
 // command channel rides on it now.
 type reportResponse struct {
-	OK        bool       `json:"ok"`
-	Chain     *chainTask `json:"chain,omitempty"`
-	ChainStop string     `json:"chain_stop,omitempty"`
+	OK         bool         `json:"ok"`
+	ChainTasks []*chainTask `json:"chain_tasks,omitempty"`
+	ChainStops []string     `json:"chain_stops,omitempty"`
 }
 
 // chainRateBytes converts a session rate in Mbps (decimal, as users
@@ -103,7 +120,20 @@ func validateChainTask(t *chainTask) error {
 	if t.NextAddr == "" {
 		return fmt.Errorf("chain task has no next_addr")
 	}
+	if t.Desired != "" && t.Desired != "running" && t.Desired != "paused" {
+		return fmt.Errorf("chain desired %q unknown", t.Desired)
+	}
 	return nil
+}
+
+// taskDeadline resolves the current interval deadline of a task:
+// the explicit deadline_unix when present, else start_at+duration.
+func taskDeadline(t *chainTask) time.Time {
+	if t.DeadlineUnix > 0 {
+		return time.Unix(t.DeadlineUnix, 0)
+	}
+	start, _ := time.Parse(time.RFC3339, t.StartAt)
+	return start.Add(time.Duration(t.DurationSec) * time.Second)
 }
 
 // ---------- pacing ----------
@@ -134,25 +164,20 @@ func (p *pacer) pace(n int) {
 
 // ---------- chain manager (one per process, owned by the App) ----------
 
-// chainManager runs at most one chain session at a time. It is
-// shared between the agent (which feeds it tasks from report
-// responses and reads its snapshot for reports) and lives across
-// agent restarts, so a settings save does not kill a running ring.
+// chainManager owns every chain run on this node plus the shared
+// listener. It is shared between the agent (which feeds it tasks
+// from report responses and reads its snapshot for reports) and
+// lives across agent restarts, so a settings save does not kill a
+// running ring.
 type chainManager struct {
 	mu         sync.Mutex
 	listenPort int
-	task       *chainTask
-	state      string
-	errText    string
-	stopped    bool
-	cancel     context.CancelFunc
-
-	rx atomic.Uint64
-	tx atomic.Uint64
+	runs       map[string]*chainRun
+	ln         net.Listener
 }
 
 func newChainManager() *chainManager {
-	return &chainManager{state: "idle"}
+	return &chainManager{runs: map[string]*chainRun{}}
 }
 
 func (m *chainManager) setListenPort(p int) {
@@ -161,223 +186,481 @@ func (m *chainManager) setListenPort(p int) {
 	m.mu.Unlock()
 }
 
-func (m *chainManager) snapshot() chainStatus {
+// snapshot returns the status of every known run, sorted by
+// session id for a stable report layout. It also reaps terminal
+// runs whose retention window has passed.
+func (m *chainManager) snapshot() []chainStatus {
+	m.mu.Lock()
+	m.reapLocked()
+	out := make([]chainStatus, 0, len(m.runs))
+	for _, r := range m.runs {
+		out = append(out, r.status())
+	}
+	m.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].SessionID < out[j].SessionID })
+	return out
+}
+
+// reapLocked drops done/failed runs older than chainRetention and
+// closes the shared listener once nothing is known any more. The
+// caller must hold m.mu.
+func (m *chainManager) reapLocked() {
+	now := time.Now()
+	for id, r := range m.runs {
+		if r.terminal() && now.Sub(r.finishedAt()) > chainRetention {
+			delete(m.runs, id)
+		}
+	}
+	if len(m.runs) == 0 && m.ln != nil {
+		m.ln.Close()
+		m.ln = nil
+	}
+}
+
+// handleTasks applies the task list from one report response. New
+// sessions get a run; known sessions just adopt the latest desired
+// state and deadline (duplicate deliveries are no-ops).
+func (m *chainManager) handleTasks(tasks []*chainTask) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	st := chainStatus{
-		State: m.state,
-		RXG:   float64(m.rx.Load()) / bytesPerG,
-		TXG:   float64(m.tx.Load()) / bytesPerG,
-		Error: m.errText,
+	for _, t := range tasks {
+		if t == nil {
+			continue
+		}
+		if r, ok := m.runs[t.SessionID]; ok {
+			r.applyTask(t)
+			continue
+		}
+		r := newChainRun(m, t)
+		m.runs[t.SessionID] = r
+		if err := validateChainTask(t); err != nil {
+			r.failNow(err.Error())
+			continue
+		}
+		go r.supervise()
 	}
-	if m.task != nil {
-		st.SessionID = m.task.SessionID
+	if len(tasks) > 0 {
+		m.ensureListenerLocked()
 	}
-	return st
+	m.reapLocked()
 }
 
-// handleTask accepts a task from a report response. The server
-// re-sends the same task with every report while the session is
-// live, so duplicates of the current session are ignored; a new
-// session only replaces an idle or finished one.
-func (m *chainManager) handleTask(t *chainTask) {
+// handleStops deletes the named runs outright: a stopped session
+// is aborted and never reported again.
+func (m *chainManager) handleStops(ids []string) {
 	m.mu.Lock()
-	if m.task != nil && m.task.SessionID == t.SessionID {
-		m.mu.Unlock()
-		return // duplicate delivery of the current/last session
+	for _, id := range ids {
+		if r, ok := m.runs[id]; ok {
+			r.teardown()
+			delete(m.runs, id)
+		}
 	}
-	if m.state == "scheduled" || m.state == "running" {
-		m.mu.Unlock()
-		return // busy with another session; never preempt a live ring
-	}
-	port := m.listenPort
-	m.task = t
-	m.state = "scheduled"
-	m.errText = ""
-	m.stopped = false
-	m.rx.Store(0)
-	m.tx.Store(0)
-	ctx, cancel := context.WithCancel(context.Background())
-	m.cancel = cancel
+	m.reapLocked()
 	m.mu.Unlock()
-	go m.runSession(ctx, t, port)
 }
 
-// stop aborts the named session if it is the current one.
-func (m *chainManager) stop(sessionID string) {
-	m.mu.Lock()
-	if m.task == nil || m.task.SessionID != sessionID {
-		m.mu.Unlock()
+// ensureListenerLocked opens the shared chain listener on first
+// use. It stays open while any session is known. The caller must
+// hold m.mu.
+func (m *chainManager) ensureListenerLocked() {
+	if m.ln != nil || m.listenPort <= 0 || m.listenPort > 65535 {
 		return
 	}
-	if m.state == "scheduled" || m.state == "running" {
-		m.state = "stopped"
-		m.stopped = true
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", m.listenPort))
+	if err != nil {
+		// Every known run will fail on its own terms (its inbound
+		// side never completes); record the cause on scheduled ones.
+		for _, r := range m.runs {
+			r.noteListenError(err)
+		}
+		return
 	}
-	cancel := m.cancel
+	m.ln = ln
+	go m.acceptLoop(ln)
+}
+
+func (m *chainManager) acceptLoop(ln net.Listener) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go m.handleAccepted(conn)
+	}
+}
+
+// handleAccepted reads the one-line handshake and demultiplexes
+// the stream to the owning session's run. Unknown sessions, bad
+// tokens and sessions that are not currently accepting streams are
+// closed without an ack — the listen port is reachable from the
+// internet and random scanners must get nothing.
+func (m *chainManager) handleAccepted(conn net.Conn) {
+	br := bufio.NewReader(conn)
+	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+	line, err := br.ReadString('\n')
+	if err != nil {
+		conn.Close()
+		return
+	}
+	f := strings.Fields(line)
+	if len(f) != 3 || f[0] != "vpsmon-chain/1" {
+		conn.Close()
+		return
+	}
+	m.mu.Lock()
+	r, ok := m.runs[f[1]]
 	m.mu.Unlock()
+	if !ok || !r.tryAccept(conn, br, f[2]) {
+		conn.Close()
+	}
+}
+
+// ---------- one session on this node ----------
+
+// chainRun is this node's participation in one session. Byte
+// counters live for the whole session and survive pause/resume
+// segments. A "segment" (epoch) is one continuous streaming
+// interval: the epoch counter advances each time a segment fully
+// ends, so stream completions from a draining segment never count
+// toward the next one.
+type chainRun struct {
+	id  string
+	mgr *chainManager
+
+	mu         sync.Mutex
+	task       *chainTask // latest task seen
+	state      string     // scheduled|running|paused|done|failed
+	errText    string
+	failErr    string // first hard leg error, consumed by the supervisor
+	desired    string
+	startAt    time.Time
+	deadlineNs atomic.Int64 // current interval deadline (UnixNano); 0 = none
+
+	epoch    int
+	inDone   int // genuine inbound streams completed in the current epoch
+	inActive int // inbound streams currently being served
+
+	generating     bool
+	genCancel      context.CancelFunc
+	genDone        chan struct{} // closed when the current generators exit
+	spawnDeadline  time.Time     // deadline the current/last generators were spawned for
+	finishedAtTime time.Time
+	gone           bool // deleted by a stop: supervisor and legs must wind down
+
+	conns map[net.Conn]struct{}
+
+	rx atomic.Uint64
+	tx atomic.Uint64
+}
+
+func newChainRun(m *chainManager, t *chainTask) *chainRun {
+	r := &chainRun{
+		id:    t.SessionID,
+		mgr:   m,
+		state: "scheduled",
+		conns: map[net.Conn]struct{}{},
+	}
+	r.applyTaskLocked(t)
+	return r
+}
+
+// applyTaskLocked adopts a (possibly duplicate) task. The caller
+// holds the manager lock (creation) or the run is not yet shared.
+func (r *chainRun) applyTaskLocked(t *chainTask) {
+	r.task = t
+	r.desired = t.Desired
+	if r.desired == "" {
+		r.desired = "running"
+	}
+	r.startAt, _ = time.Parse(time.RFC3339, t.StartAt)
+	if r.desired == "paused" {
+		r.deadlineNs.Store(0)
+	} else {
+		r.deadlineNs.Store(taskDeadline(t).UnixNano())
+	}
+	if r.state == "scheduled" && r.desired == "paused" {
+		r.state = "paused"
+	}
+}
+
+// applyTask adopts a task for an existing run. Terminal runs ignore
+// updates: the server stops sending tasks for them shortly after
+// they finish anyway.
+func (r *chainRun) applyTask(t *chainTask) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.gone || r.state == "done" || r.state == "failed" {
+		return
+	}
+	// A task that fails validation mid-session must not corrupt the
+	// run; the previously adopted task stays in force.
+	if err := validateChainTask(t); err != nil {
+		return
+	}
+	r.applyTaskLocked(t)
+}
+
+func (r *chainRun) deadline() time.Time {
+	if ns := r.deadlineNs.Load(); ns > 0 {
+		return time.Unix(0, ns)
+	}
+	return time.Time{}
+}
+
+func (r *chainRun) terminal() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.state == "done" || r.state == "failed"
+}
+
+func (r *chainRun) finishedAt() time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.finishedAtTime
+}
+
+func (r *chainRun) status() chainStatus {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return chainStatus{
+		SessionID: r.id,
+		State:     r.state,
+		RXG:       float64(r.rx.Load()) / bytesPerG,
+		TXG:       float64(r.tx.Load()) / bytesPerG,
+		Error:     r.errText,
+	}
+}
+
+// failNow marks a run failed before its supervisor starts (invalid
+// task at creation time).
+func (r *chainRun) failNow(msg string) {
+	r.mu.Lock()
+	r.state = "failed"
+	r.errText = msg
+	r.finishedAtTime = time.Now()
+	r.mu.Unlock()
+}
+
+// noteListenError records a shared-listener failure on a run that
+// has not started streaming yet; its supervisor turns it into a
+// proper failure.
+func (r *chainRun) noteListenError(err error) {
+	r.mu.Lock()
+	if (r.state == "scheduled" || r.state == "paused") && r.failErr == "" {
+		r.failErr = "chain listen: " + err.Error()
+	}
+	r.mu.Unlock()
+}
+
+// setFail records the first hard error any leg of this session hit;
+// the supervisor performs the actual teardown and state change.
+func (r *chainRun) setFail(err error) {
+	r.mu.Lock()
+	if r.failErr == "" && r.state != "done" && r.state != "failed" {
+		r.failErr = err.Error()
+	}
+	r.mu.Unlock()
+}
+
+// teardown aborts everything belonging to the run (used when the
+// session is deleted server-side). The run is dropped from the
+// manager right after, so no state is recorded.
+func (r *chainRun) teardown() {
+	r.mu.Lock()
+	r.gone = true
+	cancel := r.genCancel
+	conns := make([]net.Conn, 0, len(r.conns))
+	for c := range r.conns {
+		conns = append(conns, c)
+	}
+	r.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-}
-
-// finish records the terminal state of a session, unless a stop
-// already claimed it.
-func (m *chainManager) finish(state, errText string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.stopped {
-		m.state = "stopped"
-		return
-	}
-	m.state = state
-	m.errText = errText
-}
-
-func (m *chainManager) setRunning() {
-	m.mu.Lock()
-	if m.state == "scheduled" {
-		m.state = "running"
-	}
-	m.mu.Unlock()
-}
-
-// runSession executes one session: open the listener right away
-// (state scheduled), at start_at the initiator starts generating,
-// relays forward what arrives, and the session ends when all
-// inbound streams have drained.
-func (m *chainManager) runSession(ctx context.Context, task *chainTask, listenPort int) {
-	if err := validateChainTask(task); err != nil {
-		m.finish("failed", err.Error())
-		return
-	}
-	if listenPort <= 0 || listenPort > 65535 {
-		m.finish("failed", fmt.Sprintf("invalid chain listen port %d", listenPort))
-		return
-	}
-	startAt, _ := time.Parse(time.RFC3339, task.StartAt)
-	deadline := startAt.Add(time.Duration(task.DurationSec+chainGraceSec) * time.Second)
-	sctx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", listenPort))
-	if err != nil {
-		m.finish("failed", "chain listen: "+err.Error())
-		return
-	}
-	defer ln.Close()
-	go func() { // unblock Accept when the session ends
-		<-sctx.Done()
-		ln.Close()
-	}()
-
-	sess := &chainConnSet{}
-	var inboundWG sync.WaitGroup
-	inboundDone := make(chan struct{})
-	var inboundCount atomic.Int32
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			inboundWG.Add(1)
-			go func(c net.Conn) {
-				defer inboundWG.Done()
-				// Only streams that pass the handshake count toward
-				// completion: the listen port is reachable from the
-				// internet, and random scanners must not be able to
-				// "complete" a session that never carried data.
-				if m.handleInbound(sctx, task, c, sess) {
-					if inboundCount.Add(1) == chainStreams {
-						close(inboundDone)
-					}
-				}
-			}(conn)
-		}
-	}()
-
-	if task.IsInitiator {
-		go m.runInitiator(sctx, task, startAt, sess)
-	} else {
-		// A relay has nothing to do until data arrives, but flip to
-		// running at start_at so the panel shows the phase.
-		go func() {
-			if d := time.Until(startAt); d > 0 {
-				select {
-				case <-time.After(d):
-					m.setRunning()
-				case <-sctx.Done():
-				}
-			} else {
-				m.setRunning()
-			}
-		}()
-	}
-
-	select {
-	case <-inboundDone:
-		inboundWG.Wait()
-		if errText := sess.getErr(); errText != "" {
-			m.finish("failed", errText)
-		} else {
-			m.finish("done", "")
-		}
-	case <-sctx.Done():
-		if ctx.Err() != nil { // parent cancelled: stop() already set the state
-			m.finish("stopped", "")
-		} else {
-			m.finish("failed", "chain session timed out before all streams completed")
-		}
+	for _, c := range conns {
+		c.Close()
 	}
 }
 
-// chainConnSet tracks the onward connections a relay opens, so a
-// teardown closes everything (kept minimal: conns close themselves
-// at EOF; the set exists for future hard-abort needs). It also
-// records the first hard error any leg hit, so a session whose
-// streams all ended early because a dial failed is reported as
-// failed rather than done.
-type chainConnSet struct {
-	mu    sync.Mutex
-	conns []net.Conn
-	err   string
+func (r *chainRun) trackConn(c net.Conn) {
+	r.mu.Lock()
+	r.conns[c] = struct{}{}
+	r.mu.Unlock()
 }
 
-func (s *chainConnSet) add(c net.Conn) {
-	s.mu.Lock()
-	s.conns = append(s.conns, c)
-	s.mu.Unlock()
+func (r *chainRun) untrackConn(c net.Conn) {
+	r.mu.Lock()
+	delete(r.conns, c)
+	r.mu.Unlock()
 }
 
-func (s *chainConnSet) setErr(err error) {
-	s.mu.Lock()
-	if s.err == "" {
-		s.err = err.Error()
+// closeConns force-closes every live stream of the run (failure and
+// timeout teardown; pause deliberately does NOT do this — streams
+// drain by EOF instead).
+func (r *chainRun) closeConns() {
+	r.mu.Lock()
+	conns := make([]net.Conn, 0, len(r.conns))
+	for c := range r.conns {
+		conns = append(conns, c)
 	}
-	s.mu.Unlock()
+	r.mu.Unlock()
+	for _, c := range conns {
+		c.Close()
+	}
 }
 
-func (s *chainConnSet) getErr() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.err
-}
-
-// runInitiator generates the stream: at start_at it dials the next
-// hop chainStreams times and writes generated data at the session
-// rate (split evenly across streams) for duration_sec.
-func (m *chainManager) runInitiator(ctx context.Context, task *chainTask, startAt time.Time, sess *chainConnSet) {
-	if d := time.Until(startAt); d > 0 {
-		select {
-		case <-time.After(d):
-		case <-ctx.Done():
+// supervise drives the run's state machine until it reaches a
+// terminal state or is deleted.
+func (r *chainRun) supervise() {
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		<-tick.C
+		if r.step() {
 			return
 		}
 	}
-	m.setRunning()
+}
+
+// step is one supervisor evaluation; it reports whether the
+// supervisor should exit.
+func (r *chainRun) step() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.gone {
+		return true
+	}
+	now := time.Now()
+	switch r.state {
+	case "done", "failed":
+		return true
+	}
+
+	// A hard leg error fails only this session.
+	if r.failErr != "" {
+		r.finishLocked("failed", r.failErr)
+		return true
+	}
+
+	deadline := r.deadline()
+	switch r.state {
+	case "scheduled":
+		if r.desired == "paused" {
+			r.state = "paused"
+		} else if !now.Before(r.startAt) {
+			r.state = "running"
+		}
+	case "paused":
+		if r.desired == "running" && !deadline.IsZero() && now.Before(deadline) {
+			r.state = "running"
+		}
+	case "running":
+		if r.desired == "paused" {
+			// Suspend the segment: the initiator stops generating
+			// at once; relays stop accepting new streams (dispatch
+			// checks desired) and let the ones in flight drain by
+			// EOF. The segment is over once nothing is in flight;
+			// counters are kept for the next segment.
+			if r.generating && r.genCancel != nil {
+				r.genCancel()
+			}
+			if !r.generating && r.inActive == 0 {
+				r.epoch++
+				r.inDone = 0
+				r.state = "paused"
+			}
+			return false
+		}
+		// desired == running
+		if !deadline.IsZero() && now.After(deadline.Add(time.Duration(chainGraceSec)*time.Second)) {
+			r.finishLocked("failed", "chain session timed out before all streams completed")
+			return true
+		}
+		if r.task != nil && r.task.IsInitiator {
+			if r.generating {
+				// Generators are streaming toward the deadline.
+			} else if genDoneClosed(r.genDone) && r.inDone >= chainStreams {
+				// Generated the full interval and the ring came
+				// back around: session complete.
+				r.finishLocked("done", "")
+				return true
+			}
+		} else {
+			// Relay: complete once every stream of this segment
+			// has drained and the deadline has been reached.
+			if r.inDone >= chainStreams && !deadline.IsZero() && !now.Before(deadline) {
+				r.finishLocked("done", "")
+				return true
+			}
+		}
+	}
+
+	// Spawn the initiator's generators when a running interval
+	// needs them: not currently generating, the start moment has
+	// come, the deadline is still ahead, and this deadline is not
+	// the one the previous generators already served (a resume
+	// always brings a fresh, later deadline).
+	if r.state == "running" && r.desired == "running" && r.task != nil && r.task.IsInitiator &&
+		!r.generating && !now.Before(r.startAt) && !deadline.IsZero() && now.Before(deadline) &&
+		deadline.After(r.spawnDeadline) {
+		r.spawnGeneratorsLocked(deadline)
+	}
+	return false
+}
+
+// finishLocked moves the run to a terminal state and tears its
+// streams down. The caller must hold r.mu.
+func (r *chainRun) finishLocked(state, errText string) {
+	r.state = state
+	r.errText = errText
+	r.finishedAtTime = time.Now()
+	if r.genCancel != nil {
+		r.genCancel()
+	}
+	go r.closeConns()
+}
+
+func genDoneClosed(ch chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// spawnGeneratorsLocked starts the initiator's generator goroutines
+// for one running interval. The caller must hold r.mu.
+func (r *chainRun) spawnGeneratorsLocked(deadline time.Time) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	r.genCancel = cancel
+	r.genDone = done
+	r.generating = true
+	r.spawnDeadline = deadline
+	task := r.task
+	go func() {
+		defer close(done)
+		defer func() {
+			r.mu.Lock()
+			if r.genDone == done {
+				r.generating = false
+			}
+			r.mu.Unlock()
+		}()
+		r.generate(ctx, task, deadline)
+	}()
+}
+
+// generate is the initiator's sending side: it dials the next hop
+// chainStreams times and writes generated data at the session rate
+// (split evenly across streams) until the interval deadline or
+// cancellation (pause/stop/failure).
+func (r *chainRun) generate(ctx context.Context, task *chainTask, deadline time.Time) {
 	perStream := chainRateBytes(task.RateMbps) / chainStreams
-	end := time.Now().Add(time.Duration(task.DurationSec) * time.Second)
 	var wg sync.WaitGroup
 	for i := 0; i < chainStreams; i++ {
 		wg.Add(1)
@@ -385,14 +668,20 @@ func (m *chainManager) runInitiator(ctx context.Context, task *chainTask, startA
 			defer wg.Done()
 			conn, err := dialChain(ctx, task)
 			if err != nil {
-				sess.setErr(err)
+				if ctx.Err() == nil {
+					r.setFail(err)
+				}
 				return
 			}
-			defer conn.Close()
+			r.trackConn(conn)
+			defer func() {
+				r.untrackConn(conn)
+				conn.Close()
+			}()
 			buf := make([]byte, chainChunkSize)
 			_, _ = rand.Read(buf)
 			p := &pacer{rate: perStream}
-			for time.Now().Before(end) {
+			for time.Now().Before(deadline) {
 				select {
 				case <-ctx.Done():
 					return
@@ -400,7 +689,7 @@ func (m *chainManager) runInitiator(ctx context.Context, task *chainTask, startA
 				}
 				n, err := conn.Write(buf)
 				if n > 0 {
-					m.tx.Add(uint64(n))
+					r.tx.Add(uint64(n))
 					p.pace(n)
 				}
 				if err != nil {
@@ -412,73 +701,106 @@ func (m *chainManager) runInitiator(ctx context.Context, task *chainTask, startA
 	wg.Wait()
 }
 
-// handleInbound serves one accepted stream. It validates the
-// handshake, then either discards (initiator: this is the ring
-// coming back) or forwards onward with pacing (relay). It reports
-// whether the stream was a genuine ring stream (handshake valid).
-func (m *chainManager) handleInbound(ctx context.Context, task *chainTask, conn net.Conn, sess *chainConnSet) bool {
-	defer conn.Close()
-	br := bufio.NewReader(conn)
-	_ = conn.SetReadDeadline(time.Now().Add(chainDialRetryWindow))
-	line, err := br.ReadString('\n')
-	if err != nil || !validHandshake(line, task) {
+// tryAccept validates an inbound stream against this run and, if
+// the session is currently accepting, acks it and starts serving
+// it. It reports whether the stream was accepted (the caller
+// closes the connection otherwise).
+func (r *chainRun) tryAccept(conn net.Conn, br *bufio.Reader, token string) bool {
+	r.mu.Lock()
+	if r.gone || r.task == nil || token != r.task.Token ||
+		r.desired != "running" || r.state == "done" || r.state == "failed" {
+		r.mu.Unlock()
 		return false
 	}
-	if _, err := conn.Write([]byte("ok\n")); err != nil {
-		return true
-	}
-	_ = conn.SetReadDeadline(time.Time{})
+	epoch := r.epoch
+	r.inActive++
+	r.mu.Unlock()
 
+	_ = conn.SetReadDeadline(time.Time{})
+	if _, err := conn.Write([]byte("ok\n")); err != nil {
+		r.mu.Lock()
+		r.inActive--
+		r.mu.Unlock()
+		return false
+	}
+	r.trackConn(conn)
+	go r.serveInbound(conn, br, epoch)
+	return true
+}
+
+// serveInbound serves one accepted stream of this session: the
+// initiator discards what came back around the ring, a relay dials
+// onward and forwards with pacing, until EOF.
+func (r *chainRun) serveInbound(conn net.Conn, br *bufio.Reader, epoch int) {
+	defer func() {
+		r.untrackConn(conn)
+		conn.Close()
+		r.mu.Lock()
+		r.inActive--
+		if epoch == r.epoch {
+			r.inDone++
+		}
+		r.mu.Unlock()
+	}()
+
+	task := r.currentTask()
+	if task == nil {
+		return
+	}
 	if task.IsInitiator {
-		// Discard and count until the last hop closes.
 		n, _ := io.CopyBuffer(io.Discard, br, make([]byte, chainChunkSize))
-		m.rx.Add(uint64(n))
-		return true
+		r.rx.Add(uint64(n))
+		return
 	}
 
 	// Relay: open the onward leg, then forward with pacing.
-	onward, err := dialChain(ctx, task)
+	onward, err := dialChain(context.Background(), task)
 	if err != nil {
-		sess.setErr(err)
-		return true
+		r.setFail(err)
+		return
 	}
-	defer onward.Close()
-	sess.add(onward)
+	r.trackConn(onward)
+	defer func() {
+		r.untrackConn(onward)
+		onward.Close()
+	}()
 	perStream := chainRateBytes(task.RateMbps) / chainStreams
 	p := &pacer{rate: perStream}
 	buf := make([]byte, chainChunkSize)
 	for {
 		n, rerr := br.Read(buf)
 		if n > 0 {
-			m.rx.Add(uint64(n))
+			r.rx.Add(uint64(n))
 			off := 0
 			for off < n {
 				wn, werr := onward.Write(buf[off:n])
 				if wn > 0 {
 					off += wn
-					m.tx.Add(uint64(wn))
+					r.tx.Add(uint64(wn))
 					p.pace(wn)
 				}
 				if werr != nil {
-					return true
+					return
 				}
 			}
 		}
 		if rerr != nil {
-			return true // EOF or error: close onward (deferred) so the next hop sees EOF
-		}
-		select {
-		case <-ctx.Done():
-			return true
-		default:
+			return // EOF or error: close onward (deferred) so the next hop sees EOF
 		}
 	}
 }
 
+func (r *chainRun) currentTask() *chainTask {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.task
+}
+
 // dialChain dials the next hop and performs the sender side of the
-// handshake, retrying the dial for up to chainDialRetryWindow (the
-// next hop's listener opens when it receives the task, which can be
-// a report interval after this node got its own).
+// handshake, retrying for up to chainDialRetryWindow: the next
+// hop's shared listener opens when it receives its first task, and
+// a peer that has not adopted a resume yet rejects the handshake —
+// both sort themselves out within the window.
 func dialChain(ctx context.Context, task *chainTask) (net.Conn, error) {
 	deadline := time.Now().Add(chainDialRetryWindow)
 	var lastErr error
@@ -488,11 +810,13 @@ func dialChain(ctx context.Context, task *chainTask) (net.Conn, error) {
 		if err == nil {
 			if err := chainHandshake(conn, task); err != nil {
 				conn.Close()
-				return nil, err // a bad handshake will not fix itself by retrying
+				lastErr = err
+			} else {
+				return conn, nil
 			}
-			return conn, nil
+		} else {
+			lastErr = err
 		}
-		lastErr = err
 		if time.Now().After(deadline) {
 			return nil, fmt.Errorf("dial next hop %s: %w", task.NextAddr, lastErr)
 		}
@@ -519,9 +843,4 @@ func chainHandshake(conn net.Conn, task *chainTask) error {
 		return fmt.Errorf("chain handshake rejected: %q", strings.TrimSpace(ack))
 	}
 	return nil
-}
-
-func validHandshake(line string, task *chainTask) bool {
-	f := strings.Fields(line)
-	return len(f) == 3 && f[0] == "vpsmon-chain/1" && f[1] == task.SessionID && f[2] == task.Token
 }

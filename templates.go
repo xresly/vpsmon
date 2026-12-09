@@ -321,7 +321,7 @@ var clientTmpl = template.Must(template.New("client").Funcs(funcMap).Parse(`
 <label>公开地址（上一跳拨入用的地址：域名或 IP，可带端口）</label>
 <input type="text" name="chain_public_addr" value="{{.Cfg.ChainPublicAddr}}" placeholder="如 node.example.com 或 1.2.3.4:48097">
 <div class="hint">只填主机名/IP 时，汇报时会自动补上监听端口。IPv6 地址请写成 [addr]:port 或裸地址（会自动加括号）。留空 = 不对外公布地址，环上的上一台将无法连入。</div>
-{{if and .Cfg.ChainEnabled .Last}}<div class="hint">本机链状态：{{if .Last.Chain.State}}{{.Last.Chain.State}}{{else}}idle{{end}} · 本会话 ↓ {{gu .Last.Chain.RXG}} · ↑ {{gu .Last.Chain.TXG}}{{if .Last.Chain.Error}} · 错误：{{.Last.Chain.Error}}{{end}}</div>{{end}}
+{{if and .Cfg.ChainEnabled .Last .Last.Chain}}<div class="hint">本机参与的链会话：{{range .Last.Chain}}<br>· <code>{{.SessionID}}</code> — {{.State}} · ↓ {{gu .RXG}} · ↑ {{gu .TXG}}{{if .Error}} · 错误：{{.Error}}{{end}}{{end}}</div>{{end}}
 <button class="btn" type="submit">保存并生效</button>
 </form>
 <h2>重新播种</h2>
@@ -446,18 +446,35 @@ func renderSettings(w http.ResponseWriter, s *session, d settingsData) {
 
 var chainTmpl = template.Must(template.New("chain").Funcs(funcMap).Parse(`
 <h1>流量链</h1>
-<div class="sub">把几台机器串成一个环，传递一段生成的数据流：环上每台同时消耗下行 + 上行。先设速率和时长，确认总流量后再开始；传输到时自动停止。</div>
-{{if .HasSession}}
+<div class="sub">把几台机器串成一个环，传递一段生成的数据流：环上每台同时消耗下行 + 上行。可以同时运行多条链；每条链可暂停/继续（时长只算实际传输时间），停止后即删除、不再显示。先设速率和时长，确认总流量后再开始；传输到时自动停止。</div>
+{{range .Sessions}}
 <div class="card" style="margin-bottom:18px;max-width:760px">
-<div>当前会话 <code>{{.Sess.ID}}</code> · 状态 <b>{{.Phase}}</b> · 速率 {{printf "%g" .Sess.RateMbps}} Mbps · 时长 {{.Sess.DurationSec}} 秒 · 开始于 {{.Sess.StartAt.Format "01-02 15:04:05"}}</div>
-<div style="margin-top:6px">每台预计消耗（上下行合计）<b>{{gu .PerNodeG}}</b> · 全环合计 <b>{{gu .RingG}}</b>{{if eq .Phase "running"}} · 已进行 {{.ElapsedSec}} 秒 · 剩余约 {{.RemainingSec}} 秒{{end}}</div>
-{{if or (eq .Phase "scheduled") (eq .Phase "running")}}
-<form method="post" action="/chain" onsubmit="return confirm('停止当前流量链会话？')">
-<input type="hidden" name="csrf" value="{{.CSRF}}">
-<input type="hidden" name="step" value="stop">
-<button class="btn alt" type="submit">停止会话</button>
+<div>会话 <code>{{.Sess.ID}}</code> · 状态 <b>{{.Phase}}</b> · 速率 {{printf "%g" .Sess.RateMbps}} Mbps · 时长 {{.Sess.DurationSec}} 秒 · 开始于 {{.Sess.StartAt.Format "01-02 15:04:05"}}</div>
+<div style="margin-top:6px">每台预计消耗（上下行合计）<b>{{gu .PerNodeG}}</b> · 全环合计 <b>{{gu .RingG}}</b>{{if or (eq .Phase "running") (eq .Phase "paused")}} · 已传输 {{.ActiveElapsedSec}} 秒 · 剩余约 {{.RemainingSec}} 秒（暂停期间不计时）{{end}}</div>
+<div style="margin-top:8px">
+{{if eq .Phase "running"}}
+<form method="post" action="/chain" style="display:inline">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="step" value="pause">
+<input type="hidden" name="session_id" value="{{.Sess.ID}}">
+<button class="btn alt" type="submit">暂停</button>
 </form>
 {{end}}
+{{if eq .Phase "paused"}}
+<form method="post" action="/chain" style="display:inline">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="step" value="resume">
+<input type="hidden" name="session_id" value="{{.Sess.ID}}">
+<button class="btn" type="submit">继续</button>
+</form>
+{{end}}
+<form method="post" action="/chain" style="display:inline" onsubmit="return confirm('停止并删除该流量链会话？删除后不再显示。')">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="step" value="stop">
+<input type="hidden" name="session_id" value="{{.Sess.ID}}">
+<button class="btn alt" type="submit">停止并删除</button>
+</form>
+</div>
 <table class="ct" style="margin-top:12px">
 <tr><th>成员</th><th>拨入地址</th><th>链状态</th><th>↓ 接收</th><th>↑ 发送</th></tr>
 {{range .Rows}}<tr><td>{{.Name}}</td><td>{{if .Addr}}{{.Addr}}{{else}}-{{end}}</td><td>{{if .HasReport}}{{.State}}{{else}}无汇报{{end}}</td><td>{{gu .RXG}}</td><td>{{gu .TXG}}</td></tr>{{end}}

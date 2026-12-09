@@ -139,11 +139,13 @@ type App struct {
 	agentGen    uint64
 
 	// Traffic chain: one client-side engine (survives agent
-	// restarts) plus the server-side current session.
-	chainMgr  *chainManager
-	chainMu   sync.Mutex
-	chainSess *chainSessionState
-	chainFile string
+	// restarts) plus the server-side session set and stop
+	// tombstones.
+	chainMgr        *chainManager
+	chainMu         sync.Mutex
+	chainSessions   map[string]*chainSessionState
+	chainTombstones map[string]time.Time // session id -> stop moment (in-memory only)
+	chainFile       string
 
 	selfMu sync.RWMutex
 	self   *nodeEntry
@@ -156,19 +158,21 @@ type App struct {
 
 func newApp(cfgPath string, cfg *AppConfig) *App {
 	a := &App{
-		cfgPath:  cfgPath,
-		cfg:      cfg,
-		store:    newNodeStore(),
-		sessions: map[string]*session{},
-		fails:    map[string][]time.Time{},
-		agent:    &agentStatus{},
-		chainMgr: newChainManager(),
+		cfgPath:         cfgPath,
+		cfg:             cfg,
+		store:           newNodeStore(),
+		sessions:        map[string]*session{},
+		fails:           map[string][]time.Time{},
+		agent:           &agentStatus{},
+		chainMgr:        newChainManager(),
+		chainSessions:   map[string]*chainSessionState{},
+		chainTombstones: map[string]time.Time{},
 	}
 	if cfg.StateFile != "" {
 		dir := filepath.Dir(cfg.StateFile)
 		a.store.setFile(filepath.Join(dir, "server-nodes.json"))
 		a.chainFile = filepath.Join(dir, "chain-session.json")
-		a.loadChainSession()
+		a.loadChainSessions()
 	}
 	return a
 }

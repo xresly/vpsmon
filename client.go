@@ -54,9 +54,10 @@ type Report struct {
 	DiskPct    float64       `json:"disk_pct"`
 	Traffic    TrafficReport `json:"traffic"`
 	// Traffic chain additions (see chain.go): the address the
-	// previous ring hop should dial, and this node's chain status.
-	ChainAddr string      `json:"chain_addr,omitempty"`
-	Chain     chainStatus `json:"chain"`
+	// previous ring hop should dial, and this node's per-session
+	// chain statuses (a node may be in several sessions at once).
+	ChainAddr string        `json:"chain_addr,omitempty"`
+	Chain     []chainStatus `json:"chain"`
 }
 
 // ---------- persistent accounting state ----------
@@ -496,15 +497,16 @@ func runAgent(ctx context.Context, cfg ClientConfig, stateFile string, status *a
 			return
 		}
 		// The report response is the chain command channel: it may
-		// carry a chain task or a stop for the current session.
+		// carry tasks for several sessions plus stop notices for
+		// deleted ones.
 		if chainMgr != nil && cfg.ChainEnabled && len(body) > 0 {
 			var rr reportResponse
 			if jerr := json.Unmarshal(body, &rr); jerr == nil {
-				if rr.ChainStop != "" {
-					chainMgr.stop(rr.ChainStop)
+				if len(rr.ChainStops) > 0 {
+					chainMgr.handleStops(rr.ChainStops)
 				}
-				if rr.Chain != nil {
-					chainMgr.handleTask(rr.Chain)
+				if len(rr.ChainTasks) > 0 {
+					chainMgr.handleTasks(rr.ChainTasks)
 				}
 			}
 		}
