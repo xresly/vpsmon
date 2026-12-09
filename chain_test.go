@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"net"
@@ -517,5 +518,268 @@ func TestChainStopDeletesSession(t *testing.T) {
 	app2.loadChainSessions()
 	if _, ok := app2.chainSessions["stopme"]; ok {
 		t.Error("stopped session restored from disk")
+	}
+}
+
+// waitRunState polls one manager until the session reaches the
+// wanted state (or fails the test on timeout).
+func waitRunState(t *testing.T, m *chainManager, sessionID, want string, timeout time.Duration) chainStatus {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		st, ok := findStatus(m, sessionID)
+		if ok && st.State == want {
+			return st
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("session %s state = %q (err %q), want %q within %v", sessionID, st.State, st.Error, want, timeout)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestChainFailedSegmentRecoverySameWindow mirrors the production
+// failure of 2026-12-10: a window opens while the initiator's next
+// hop is unreachable (there: host firewalls silently dropping the
+// chain port). The generators exhaust their dial retries and the
+// run fails; the server keeps dispatching the same window's task,
+// and once the obstruction clears, the revived run must generate
+// again FOR THE SAME DEADLINE — before the fix, the spawn guard
+// (deadline must be after spawnDeadline) pinned it at zero bytes
+// for the rest of the window.
+func TestChainFailedSegmentRecoverySameWindow(t *testing.T) {
+	oldRetry := chainDialRetryWindow
+	chainDialRetryWindow = 3 * time.Second
+	defer func() { chainDialRetryWindow = oldRetry }()
+
+	const (
+		nodes    = 2
+		rateMbps = 40.0
+		winSec   = 30
+	)
+	mgrs, ports := makeRingManagers(t, nodes)
+	dead := freeTCPPort(t) // nothing listens here: every dial is refused
+	start := time.Now().Add(1 * time.Second)
+
+	// Phase 1: the initiator's next hop is the dead port.
+	mgrs[0].handleTasks([]*chainTask{ringTask("sess-f", rateMbps, winSec, start, true, dead)})
+	mgrs[1].handleTasks([]*chainTask{ringTask("sess-f", rateMbps, winSec, start, false, ports[0])})
+	st := waitRunState(t, mgrs[0], "sess-f", "failed", 25*time.Second)
+	t.Logf("phase 1: initiator failed as expected: %s", st.Error)
+
+	// Phase 2: the obstruction clears — the server re-dispatches
+	// the SAME window (same start, same deadline); only the
+	// initiator's next_addr now reaches the live relay.
+	mgrs[0].handleTasks([]*chainTask{ringTask("sess-f", rateMbps, winSec, start, true, ports[1])})
+	mgrs[1].handleTasks([]*chainTask{ringTask("sess-f", rateMbps, winSec, start, false, ports[0])})
+
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		stI, _ := findStatus(mgrs[0], "sess-f")
+		stR, _ := findStatus(mgrs[1], "sess-f")
+		if stI.TXG*bytesPerG > 0 && stR.RXG*bytesPerG > 0 {
+			t.Logf("phase 2: initiator state=%s tx=%.2f MB rx=%.2f MB; relay rx=%.2f MB tx=%.2f MB",
+				stI.State, stI.TXG*bytesPerG/1e6, stI.RXG*bytesPerG/1e6,
+				stR.RXG*bytesPerG/1e6, stR.TXG*bytesPerG/1e6)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("revived run moved no traffic within the same window: initiator %+v, relay %+v", stI, stR)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// TestChainDoneNotRespawnedSameDeadline guards the other side of
+// the spawn marker: a segment that ran to completion ("done") must
+// not generate again when the server re-delivers the same window's
+// task — only failed segments may retry a window.
+func TestChainDoneNotRespawnedSameDeadline(t *testing.T) {
+	const (
+		nodes    = 2
+		rateMbps = 40.0
+		winSec   = 3
+	)
+	mgrs, ports := makeRingManagers(t, nodes)
+	start := time.Now().Add(1 * time.Second)
+	send := func() {
+		for i := range mgrs {
+			mgrs[i].handleTasks([]*chainTask{
+				ringTask("sess-d", rateMbps, winSec, start, i == 0, ports[(i+1)%nodes]),
+			})
+		}
+	}
+	send()
+	waitSessionState(t, mgrs, "sess-d", "done", 60*time.Second)
+
+	before := make([]chainStatus, nodes)
+	for i, m := range mgrs {
+		before[i], _ = findStatus(m, "sess-d")
+	}
+	// Re-deliver the identical (now past-deadline) task.
+	send()
+	time.Sleep(2500 * time.Millisecond)
+	for i, m := range mgrs {
+		st, _ := findStatus(m, "sess-d")
+		if st.State != "done" {
+			t.Errorf("node%d state = %q after same-window re-delivery, want done", i, st.State)
+		}
+		if st.TXG != before[i].TXG || st.RXG != before[i].RXG {
+			t.Errorf("node%d counters moved after done: rx %.0f -> %.0f, tx %.0f -> %.0f bytes",
+				i, before[i].RXG*bytesPerG, st.RXG*bytesPerG, before[i].TXG*bytesPerG, st.TXG*bytesPerG)
+		}
+	}
+}
+
+// TestChainRelayFailedRevivalAccepts checks the relay side of a
+// mid-window failure: a relay whose onward leg failed (setFail via
+// serveInbound in production; induced directly here) rejects
+// handshakes while failed, and after a same-window revival task it
+// accepts streams again. Relays hold no generator state, so
+// revival through applyTask is all they need.
+func TestChainRelayFailedRevivalAccepts(t *testing.T) {
+	oldRetry := chainDialRetryWindow
+	chainDialRetryWindow = 1500 * time.Millisecond
+	defer func() { chainDialRetryWindow = oldRetry }()
+
+	mgrs, ports := makeRingManagers(t, 2)
+	start := time.Now().Add(1 * time.Second)
+	const winSec = 60
+	relayTask := func() *chainTask {
+		return ringTask("sess-rf", 10, winSec, start, false, ports[0])
+	}
+	mgrs[1].handleTasks([]*chainTask{relayTask()})
+	waitRunState(t, mgrs[1], "sess-rf", "running", 15*time.Second)
+
+	// Fail the relay the way a dead onward hop does.
+	mgrs[1].mu.Lock()
+	run := mgrs[1].runs["sess-rf"]
+	mgrs[1].mu.Unlock()
+	if run == nil {
+		t.Fatal("relay run missing")
+	}
+	run.setFail(fmt.Errorf("dial next hop: connection refused (test-induced)"))
+	waitRunState(t, mgrs[1], "sess-rf", "failed", 15*time.Second)
+
+	probe := &chainTask{
+		SessionID: "sess-rf", Token: "tok-sess-rf",
+		NextAddr: fmt.Sprintf("127.0.0.1:%d", ports[1]),
+	}
+	if conn, err := dialChain(context.Background(), probe); err == nil {
+		conn.Close()
+		t.Fatal("handshake accepted while the relay run was failed")
+	}
+
+	// Revival with the same window's task: the relay must accept
+	// streams again.
+	mgrs[1].handleTasks([]*chainTask{relayTask()})
+	waitRunState(t, mgrs[1], "sess-rf", "running", 15*time.Second)
+	conn, err := dialChain(context.Background(), probe)
+	if err != nil {
+		t.Fatalf("handshake after revival: %v", err)
+	}
+	conn.Close()
+}
+
+// TestChainPauseResumeSameWindow covers the manual pause/resume
+// path within one window: the operator pauses mid-window (the
+// generators are cancelled without finishLocked running) and
+// resumes while the window is still open, so the server
+// re-dispatches the SAME window — same start, same deadline.
+// Before the fix, the pause settle kept the segment's spawn
+// marker, the spawn guard (deadline must be after spawnDeadline)
+// rejected the same deadline, and the resumed session showed
+// running but moved no traffic until the window ended.
+func TestChainPauseResumeSameWindow(t *testing.T) {
+	const (
+		nodes    = 3
+		rateMbps = 20.0
+		winSec   = 30 // comfortably ahead: the whole test stays inside the window
+	)
+	mgrs, ports := makeRingManagers(t, nodes)
+	start := time.Now().Add(1 * time.Second)
+	send := func(mk func(i int) *chainTask) {
+		for i := range mgrs {
+			mgrs[i].handleTasks([]*chainTask{mk(i)})
+		}
+	}
+	totals := func() [][2]float64 { // per node: {rx, tx} in bytes
+		out := make([][2]float64, nodes)
+		for i, m := range mgrs {
+			st, _ := findStatus(m, "sess-pr")
+			out[i] = [2]float64{st.RXG * bytesPerG, st.TXG * bytesPerG}
+		}
+		return out
+	}
+	logTotals := func(stage string, tt [][2]float64) {
+		for i, v := range tt {
+			t.Logf("%s: node%d rx=%.2f MB tx=%.2f MB", stage, i, v[0]/1e6, v[1]/1e6)
+		}
+	}
+
+	// Window segment starts; let traffic flow ~2 s.
+	send(func(i int) *chainTask {
+		return ringTask("sess-pr", rateMbps, winSec, start, i == 0, ports[(i+1)%nodes])
+	})
+	waitSessionState(t, mgrs, "sess-pr", "running", 30*time.Second)
+	time.Sleep(2 * time.Second)
+	before := totals()
+	logTotals("before pause", before)
+	if before[0][1] <= 0 {
+		t.Fatalf("initiator sent nothing before pause: tx=%.0f bytes", before[0][1])
+	}
+	for i := 1; i < nodes; i++ {
+		if before[i][0] <= 0 {
+			t.Fatalf("relay node%d received nothing before pause: rx=%.0f bytes", i, before[i][0])
+		}
+	}
+
+	// Manual pause everywhere: desired=paused, no deadline.
+	send(func(i int) *chainTask {
+		tk := ringTask("sess-pr", rateMbps, winSec, start, i == 0, ports[(i+1)%nodes])
+		tk.Desired = "paused"
+		tk.DeadlineUnix = 0
+		return tk
+	})
+	waitSessionState(t, mgrs, "sess-pr", "paused", 30*time.Second)
+
+	// Once settled into paused, the counters must be frozen.
+	frozen := totals()
+	time.Sleep(1200 * time.Millisecond)
+	still := totals()
+	for i := range mgrs {
+		moved := (still[i][0] + still[i][1]) - (frozen[i][0] + frozen[i][1])
+		t.Logf("node%d moved %.0f bytes while paused", i, moved)
+		if moved != 0 {
+			t.Errorf("node%d counters moved %.0f bytes while paused, want frozen", i, moved)
+		}
+	}
+	logTotals("frozen", frozen)
+
+	// Resume with the SAME window: identical task (same start,
+	// same deadline) but desired=running. Traffic must flow
+	// again within a few seconds, still inside the window.
+	send(func(i int) *chainTask {
+		return ringTask("sess-pr", rateMbps, winSec, start, i == 0, ports[(i+1)%nodes])
+	})
+	waitSessionState(t, mgrs, "sess-pr", "running", 15*time.Second)
+	deadline := time.Now().Add(6 * time.Second)
+	for {
+		after := totals()
+		grew := true
+		for i := range mgrs {
+			if after[i][0]+after[i][1] <= frozen[i][0]+frozen[i][1] {
+				grew = false
+			}
+		}
+		if grew {
+			logTotals("after resume", after)
+			break
+		}
+		if time.Now().After(deadline) {
+			logTotals("after resume (timed out)", after)
+			t.Fatal("counters did not grow after same-window resume")
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 }

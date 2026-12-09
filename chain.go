@@ -52,8 +52,7 @@ const (
 	// chainMaxDurationSec caps one segment (one window): a window
 	// is always shorter than 24h, so a longer segment means the
 	// task is bogus.
-	chainMaxDurationSec  = 86400
-	chainDialRetryWindow = 60 * time.Second
+	chainMaxDurationSec = 86400
 	// chainGraceSec is how long after the current interval's
 	// deadline a running session may still be draining before the
 	// engine gives up on it.
@@ -64,6 +63,11 @@ const (
 	// its run is never reaped).
 	chainRetention = 10 * time.Minute
 )
+
+// chainDialRetryWindow bounds how long dialChain retries the next
+// hop before a leg gives up and fails its segment. A var rather
+// than a const so tests can shrink it; production uses 60 s.
+var chainDialRetryWindow = 60 * time.Second
 
 // chainTask is one node's assignment for one session, delivered by
 // the server inside the /api/report response under "chain_tasks".
@@ -629,6 +633,12 @@ func (r *chainRun) step() bool {
 			if !r.generating && r.inActive == 0 {
 				r.epoch++
 				r.inDone = 0
+				// The segment ended early, not by serving its
+				// window: clear the spawn marker (the same
+				// invariant as the failed path in finishLocked)
+				// so a resume inside the same window may
+				// generate again for the same deadline.
+				r.spawnDeadline = time.Time{}
 				r.state = "paused"
 			}
 			return false
@@ -660,8 +670,12 @@ func (r *chainRun) step() bool {
 	// Spawn the initiator's generators when a running interval
 	// needs them: not currently generating, the start moment has
 	// come, the deadline is still ahead, and this deadline is not
-	// the one the previous generators already served (a resume
-	// always brings a fresh, later deadline).
+	// the one the previous generators already served to
+	// completion. Segments that ended early clear the marker — a
+	// failed segment in finishLocked, a paused segment where it
+	// settles into "paused" above — so a revival or a resume
+	// inside the same window may generate again for that same
+	// deadline.
 	if r.state == "running" && r.desired == "running" && r.task != nil && r.task.IsInitiator &&
 		!r.generating && !now.Before(r.startAt) && !deadline.IsZero() && now.Before(deadline) &&
 		deadline.After(r.spawnDeadline) {
@@ -676,6 +690,16 @@ func (r *chainRun) finishLocked(state, errText string) {
 	r.state = state
 	r.errText = errText
 	r.finishedAtTime = time.Now()
+	if state == "failed" {
+		// A failed segment has not served its window: clear the
+		// spawn marker so that if a later task revives the run
+		// while the same window is still open (e.g. a firewall
+		// block is lifted mid-window), the supervisor may spawn
+		// generators for that same deadline again. A "done"
+		// segment keeps its marker — its window was fully served
+		// and must never be generated twice.
+		r.spawnDeadline = time.Time{}
+	}
 	if r.genCancel != nil {
 		r.genCancel()
 	}
