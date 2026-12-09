@@ -30,12 +30,16 @@ import (
 // initiator) generates at the session rate, relays forward what
 // arrives, and the initiator discards what comes back.
 //
-// Sessions support pause/resume. The duration counts ACTIVE
-// transmission time only: the server tracks the accumulated active
-// time and hands each running interval a deadline. A task says
-// desired=running (with deadline_unix) or desired=paused; the
-// engine starts or suspends the session's current segment
-// accordingly, keeping the byte counters across segments.
+// Sessions are recurring scheduled tasks: the server evaluates
+// each session's weekly window schedule and hands the current
+// window to members as a segment — desired=running with
+// deadline_unix set to the window end inside a window,
+// desired=paused otherwise (between windows, or while the
+// operator's manual pause override is set). The engine starts or
+// suspends the session's segment accordingly. Byte counters are
+// cumulative across windows: when a finished run's session enters
+// its next window, the arriving task revives the run and the
+// totals keep accumulating until the session is stopped.
 
 const chainStreams = 4
 
@@ -44,7 +48,10 @@ const chainStreams = 4
 const chainChunkSize = 64 * 1024
 
 const (
-	chainMaxRateMbps     = 1000.0
+	chainMaxRateMbps = 1000.0
+	// chainMaxDurationSec caps one segment (one window): a window
+	// is always shorter than 24h, so a longer segment means the
+	// task is bogus.
 	chainMaxDurationSec  = 86400
 	chainDialRetryWindow = 60 * time.Second
 	// chainGraceSec is how long after the current interval's
@@ -52,7 +59,9 @@ const (
 	// engine gives up on it.
 	chainGraceSec = 120
 	// chainRetention is how long a done/failed run stays in the
-	// report list before the manager drops it.
+	// report list after the server stops sending tasks for its
+	// session (a live recurring session keeps receiving tasks, so
+	// its run is never reaped).
 	chainRetention = 10 * time.Minute
 )
 
@@ -62,14 +71,13 @@ type chainTask struct {
 	SessionID   string  `json:"session_id"`
 	Token       string  `json:"token"`
 	RateMbps    float64 `json:"rate_mbps"`
-	DurationSec int     `json:"duration_sec"`
-	StartAt     string  `json:"start_at"` // RFC3339
+	StartAt     string  `json:"start_at"` // RFC3339: current window start, or the next window start while waiting
 	IsInitiator bool    `json:"is_initiator"`
 	NextAddr    string  `json:"next_addr"` // dial address of the next ring member
 	Desired     string  `json:"desired"`   // "running" | "paused"
-	// DeadlineUnix is the end of the current running interval as
-	// Unix seconds (start/resume moment + remaining active time);
-	// 0 when the session is paused.
+	// DeadlineUnix is the end of the current window as Unix
+	// seconds; 0 when the session is not in a window (desired
+	// is "paused" then).
 	DeadlineUnix int64 `json:"deadline_unix"`
 }
 
@@ -77,7 +85,7 @@ type chainTask struct {
 // every Report (the report's chain field is a list of these).
 type chainStatus struct {
 	SessionID string  `json:"session_id"`
-	State     string  `json:"state"` // scheduled|running|paused|done|failed
+	State     string  `json:"state"` // scheduled|waiting|running|paused|done|failed
 	RXG       float64 `json:"rx_g"`
 	TXG       float64 `json:"tx_g"`
 	Error     string  `json:"error,omitempty"`
@@ -97,9 +105,10 @@ type reportResponse struct {
 func chainRateBytes(rateMbps float64) float64 { return rateMbps * 1e6 / 8 }
 
 // chainSessionTotalBytes is the combined up+down traffic one ring
-// node spends in a session: it receives rate*duration bytes and
-// sends the same amount again. The /chain page shows exactly this
-// figure (in G) before the user confirms.
+// node spends over durationSec at a session rate: it receives
+// rate*duration bytes and sends the same amount again. The /chain
+// page uses it with a window's length for its per-window and
+// per-week figures.
 func chainSessionTotalBytes(rateMbps float64, durationSec int) float64 {
 	return 2 * chainRateBytes(rateMbps) * float64(durationSec)
 }
@@ -111,10 +120,8 @@ func validateChainTask(t *chainTask) error {
 	if t.RateMbps <= 0 || t.RateMbps > chainMaxRateMbps {
 		return fmt.Errorf("chain rate %v Mbps out of range (0, %v]", t.RateMbps, chainMaxRateMbps)
 	}
-	if t.DurationSec <= 0 || t.DurationSec > chainMaxDurationSec {
-		return fmt.Errorf("chain duration %ds out of range (0, %d]", t.DurationSec, chainMaxDurationSec)
-	}
-	if _, err := time.Parse(time.RFC3339, t.StartAt); err != nil {
+	start, err := time.Parse(time.RFC3339, t.StartAt)
+	if err != nil {
 		return fmt.Errorf("chain start_at %q: %w", t.StartAt, err)
 	}
 	if t.NextAddr == "" {
@@ -123,17 +130,31 @@ func validateChainTask(t *chainTask) error {
 	if t.Desired != "" && t.Desired != "running" && t.Desired != "paused" {
 		return fmt.Errorf("chain desired %q unknown", t.Desired)
 	}
+	if t.DeadlineUnix < 0 {
+		return fmt.Errorf("chain deadline_unix %d negative", t.DeadlineUnix)
+	}
+	if t.Desired == "running" {
+		// A running task is one window segment: it must carry the
+		// window end, and the segment (window start to end) is
+		// always shorter than a day.
+		if t.DeadlineUnix <= 0 {
+			return fmt.Errorf("running chain task has no deadline")
+		}
+		if seg := t.DeadlineUnix - start.Unix(); seg < 0 || seg > chainMaxDurationSec {
+			return fmt.Errorf("chain segment %ds out of range [0, %d]", seg, chainMaxDurationSec)
+		}
+	}
 	return nil
 }
 
-// taskDeadline resolves the current interval deadline of a task:
-// the explicit deadline_unix when present, else start_at+duration.
+// taskDeadline resolves the current window deadline of a task
+// (zero when the task carries none, i.e. the session is waiting
+// or manually paused).
 func taskDeadline(t *chainTask) time.Time {
 	if t.DeadlineUnix > 0 {
 		return time.Unix(t.DeadlineUnix, 0)
 	}
-	start, _ := time.Parse(time.RFC3339, t.StartAt)
-	return start.Add(time.Duration(t.DurationSec) * time.Second)
+	return time.Time{}
 }
 
 // ---------- pacing ----------
@@ -201,13 +222,23 @@ func (m *chainManager) snapshot() []chainStatus {
 	return out
 }
 
-// reapLocked drops done/failed runs older than chainRetention and
-// closes the shared listener once nothing is known any more. The
-// caller must hold m.mu.
+// reapLocked drops done/failed runs the server has stopped
+// sending tasks for (last task seen longer than chainRetention
+// ago) and closes the shared listener once nothing is known any
+// more. A live recurring session keeps receiving a task every
+// report cycle, so its run — and its cumulative counters — are
+// never reaped. The caller must hold m.mu.
 func (m *chainManager) reapLocked() {
 	now := time.Now()
 	for id, r := range m.runs {
-		if r.terminal() && now.Sub(r.finishedAt()) > chainRetention {
+		if !r.terminal() {
+			continue
+		}
+		last := r.finishedAt()
+		if lt := r.lastSeen(); lt.After(last) {
+			last = lt
+		}
+		if now.Sub(last) > chainRetention {
 			delete(m.runs, id)
 		}
 	}
@@ -329,12 +360,13 @@ type chainRun struct {
 
 	mu         sync.Mutex
 	task       *chainTask // latest task seen
-	state      string     // scheduled|running|paused|done|failed
+	state      string     // scheduled|waiting|running|paused|done|failed
 	errText    string
 	failErr    string // first hard leg error, consumed by the supervisor
 	desired    string
 	startAt    time.Time
-	deadlineNs atomic.Int64 // current interval deadline (UnixNano); 0 = none
+	lastTaskAt time.Time    // when the latest task for this session arrived
+	deadlineNs atomic.Int64 // current window deadline (UnixNano); 0 = none
 
 	epoch    int
 	inDone   int // genuine inbound streams completed in the current epoch
@@ -368,34 +400,56 @@ func newChainRun(m *chainManager, t *chainTask) *chainRun {
 // holds the manager lock (creation) or the run is not yet shared.
 func (r *chainRun) applyTaskLocked(t *chainTask) {
 	r.task = t
+	r.lastTaskAt = time.Now()
 	r.desired = t.Desired
 	if r.desired == "" {
 		r.desired = "running"
 	}
 	r.startAt, _ = time.Parse(time.RFC3339, t.StartAt)
-	if r.desired == "paused" {
-		r.deadlineNs.Store(0)
+	if dl := taskDeadline(t); r.desired != "paused" && !dl.IsZero() {
+		r.deadlineNs.Store(dl.UnixNano())
 	} else {
-		r.deadlineNs.Store(taskDeadline(t).UnixNano())
+		r.deadlineNs.Store(0)
 	}
 	if r.state == "scheduled" && r.desired == "paused" {
-		r.state = "paused"
+		// Not in a window (yet): the run waits for its schedule.
+		r.state = "waiting"
 	}
 }
 
-// applyTask adopts a task for an existing run. Terminal runs ignore
-// updates: the server stops sending tasks for them shortly after
-// they finish anyway.
+// applyTask adopts a task for an existing run. A task that fails
+// validation mid-session must not corrupt the run; the previously
+// adopted task stays in force.
+//
+// Sessions recur weekly, so a task arriving for a done/failed run
+// usually means the session entered its next window: the run is
+// revived with its counters kept (they accumulate across windows
+// until the session is stopped). The one exception is a stale
+// re-delivery of the window that just ended — a running task
+// whose deadline is already past — which leaves the run alone.
 func (r *chainRun) applyTask(t *chainTask) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.gone || r.state == "done" || r.state == "failed" {
+	if r.gone {
 		return
 	}
-	// A task that fails validation mid-session must not corrupt the
-	// run; the previously adopted task stays in force.
 	if err := validateChainTask(t); err != nil {
 		return
+	}
+	if r.state == "done" || r.state == "failed" {
+		if t.Desired != "paused" && !taskDeadline(t).After(time.Now()) {
+			r.lastTaskAt = time.Now()
+			return
+		}
+		r.state = "scheduled"
+		r.errText = ""
+		r.failErr = ""
+		r.finishedAtTime = time.Time{}
+		r.epoch++
+		r.inDone = 0
+		// The supervisor exited when the run turned terminal;
+		// start a new one for the revived run.
+		go r.supervise()
 	}
 	r.applyTaskLocked(t)
 }
@@ -417,6 +471,14 @@ func (r *chainRun) finishedAt() time.Time {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.finishedAtTime
+}
+
+// lastSeen is when the latest task for this run's session arrived;
+// the manager's reaper measures retention from it.
+func (r *chainRun) lastSeen() time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastTaskAt
 }
 
 func (r *chainRun) status() chainStatus {
@@ -546,11 +608,11 @@ func (r *chainRun) step() bool {
 	switch r.state {
 	case "scheduled":
 		if r.desired == "paused" {
-			r.state = "paused"
+			r.state = "waiting"
 		} else if !now.Before(r.startAt) {
 			r.state = "running"
 		}
-	case "paused":
+	case "paused", "waiting":
 		if r.desired == "running" && !deadline.IsZero() && now.Before(deadline) {
 			r.state = "running"
 		}

@@ -30,13 +30,21 @@ func TestChainSessionTotalBytes(t *testing.T) {
 }
 
 func TestValidateChainTask(t *testing.T) {
+	start := time.Now()
 	good := &chainTask{
-		SessionID: "s1", Token: "tok", RateMbps: 10, DurationSec: 60,
-		StartAt: time.Now().Format(time.RFC3339), NextAddr: "127.0.0.1:2097",
-		Desired: "running", DeadlineUnix: time.Now().Add(time.Minute).Unix(),
+		SessionID: "s1", Token: "tok", RateMbps: 10,
+		StartAt: start.Format(time.RFC3339), NextAddr: "127.0.0.1:2097",
+		Desired: "running", DeadlineUnix: start.Add(time.Minute).Unix(),
 	}
 	if err := validateChainTask(good); err != nil {
 		t.Errorf("valid task rejected: %v", err)
+	}
+	// A paused (waiting) task needs no deadline.
+	paused := *good
+	paused.Desired = "paused"
+	paused.DeadlineUnix = 0
+	if err := validateChainTask(&paused); err != nil {
+		t.Errorf("valid paused task rejected: %v", err)
 	}
 	bad := *good
 	bad.RateMbps = 2000
@@ -44,9 +52,14 @@ func TestValidateChainTask(t *testing.T) {
 		t.Error("rate above cap accepted")
 	}
 	bad = *good
-	bad.DurationSec = 90000
+	bad.DeadlineUnix = start.Add(90000 * time.Second).Unix()
 	if err := validateChainTask(&bad); err == nil {
-		t.Error("duration above cap accepted")
+		t.Error("segment longer than a day accepted")
+	}
+	bad = *good
+	bad.DeadlineUnix = 0
+	if err := validateChainTask(&bad); err == nil {
+		t.Error("running task without deadline accepted")
 	}
 	bad = *good
 	bad.NextAddr = ""
@@ -127,12 +140,13 @@ func makeRingManagers(t *testing.T, n int) ([]*chainManager, []int) {
 	return mgrs, ports
 }
 
+// ringTask builds the task the server would send for one window
+// segment starting at start and ending durSec later.
 func ringTask(sessionID string, rateMbps float64, durSec int, start time.Time, initiator bool, nextPort int) *chainTask {
 	return &chainTask{
 		SessionID:    sessionID,
 		Token:        "tok-" + sessionID,
 		RateMbps:     rateMbps,
-		DurationSec:  durSec,
 		StartAt:      start.Format(time.RFC3339),
 		IsInitiator:  initiator,
 		NextAddr:     fmt.Sprintf("127.0.0.1:%d", nextPort),
@@ -215,11 +229,12 @@ func TestChainTwoSessionsConcurrent(t *testing.T) {
 	checkSessionTotals(t, mgrs, "sess-b", chainRateBytes(30)*6) // 22.5 MB
 }
 
-// TestChainPauseResume runs one ring with a pause in the middle.
-// The duration counts active transmission only: 8 s at 20 Mbps must
-// move ~20 MB per direction even though ~3 s of wall time in the
-// middle is spent paused, during which the counters must (nearly)
-// not move.
+// TestChainPauseResume runs one ring whose segment is suspended
+// mid-window and resumed with a later deadline (the engine-level
+// mechanism behind both the manual pause override and the gap
+// between two windows). The counters must (nearly) not move while
+// suspended, and the segment total is governed by the deadlines,
+// not the wall clock.
 func TestChainPauseResume(t *testing.T) {
 	const (
 		nodes    = 3
@@ -243,8 +258,7 @@ func TestChainPauseResume(t *testing.T) {
 	waitSessionState(t, mgrs, "sess-p", "running", 30*time.Second)
 	time.Sleep(2 * time.Second)
 
-	// Pause everywhere, as the server would after folding the
-	// interval: desired=paused, no deadline.
+	// Suspend everywhere: desired=paused, no deadline.
 	send(func(i int) *chainTask {
 		tk := ringTask("sess-p", rateMbps, durSec, start, i == 0, ports[(i+1)%nodes])
 		tk.Desired = "paused"
@@ -253,8 +267,8 @@ func TestChainPauseResume(t *testing.T) {
 	})
 	waitSessionState(t, mgrs, "sess-p", "paused", 30*time.Second)
 
-	// While paused the counters must not move (beyond a trickle of
-	// drain): compare two samples 1.5 s apart; the allowance is
+	// While suspended the counters must not move (beyond a trickle
+	// of drain): compare two samples 1.5 s apart; the allowance is
 	// 10% of one second's volume.
 	oneSec := chainRateBytes(rateMbps)
 	before := make([]float64, nodes)
@@ -271,11 +285,9 @@ func TestChainPauseResume(t *testing.T) {
 			t.Errorf("node%d moved %.0f bytes while paused, want < %.0f", i, moved, 0.1*oneSec)
 		}
 	}
-	// Total paused wall time so far is ~3.5 s; keep the overall
-	// shape (resume after roughly 3 s paused). Resume with a fresh
-	// deadline: now + the remaining active time (8 s minus the
-	// ~2 s already run — approximated as 6 s; the 30% tolerance
-	// absorbs the approximation).
+	// Resume with a fresh deadline: now + the remaining active
+	// time (8 s minus the ~2 s already run — approximated as 6 s;
+	// the 30% tolerance absorbs the approximation).
 	resumeAt := time.Now()
 	send(func(i int) *chainTask {
 		tk := ringTask("sess-p", rateMbps, durSec, start, i == 0, ports[(i+1)%nodes])
@@ -287,70 +299,200 @@ func TestChainPauseResume(t *testing.T) {
 	checkSessionTotals(t, mgrs, "sess-p", wantBytes)
 }
 
-// TestChainSessionAccounting checks the server-side pause/resume
-// bookkeeping: pausing folds the running interval into the
-// accumulator, resuming sets a new deadline, the phase turns done
-// exactly when the active elapsed reaches the duration, and
-// stopping deletes the session and leaves a tombstone that shows
-// up in chain_stops.
-func TestChainSessionAccounting(t *testing.T) {
-	t0 := time.Now().Add(-time.Minute) // start_at in the past: running since t0
-	s := &chainSessionState{
-		ID:           "acct",
-		DurationSec:  100,
-		StartAt:      t0,
-		RunStartedAt: t0,
-		Members:      []string{"n1", "n2"},
-		Addrs:        map[string]string{"n1": "127.0.0.1:1", "n2": "127.0.0.1:2"},
+// TestChainWindowRevival drives one session through two windows
+// with a waiting gap between them, the way the server does for a
+// recurring schedule: window 1 runs to completion, paused tasks
+// follow (the run must revive from done into waiting, counters
+// frozen), then window 2's task revives it again and the totals
+// accumulate across both windows.
+func TestChainWindowRevival(t *testing.T) {
+	const (
+		nodes    = 3
+		rateMbps = 20.0
+		winSec   = 3
+	)
+	winBytes := chainRateBytes(rateMbps) * winSec // 7.5 MB per direction per window
+
+	mgrs, ports := makeRingManagers(t, nodes)
+	send := func(mk func(i int) *chainTask) {
+		for i := range mgrs {
+			mgrs[i].handleTasks([]*chainTask{mk(i)})
+		}
 	}
-	if got := s.activeElapsed(t0.Add(30 * time.Second)); math.Abs(got-30) > 0.001 {
-		t.Errorf("activeElapsed after 30 s = %v, want 30", got)
-	}
-	if ph := s.phase(t0.Add(30 * time.Second)); ph != "running" {
-		t.Errorf("phase at 30 s = %q, want running", ph)
-	}
-	if dl := s.deadline(); !dl.Equal(t0.Add(100 * time.Second)) {
-		t.Errorf("deadline = %v, want %v", dl, t0.Add(100*time.Second))
+	totals := func() []float64 {
+		out := make([]float64, nodes)
+		for i, m := range mgrs {
+			st, _ := findStatus(m, "sess-w")
+			out[i] = (st.RXG + st.TXG) * bytesPerG
+		}
+		return out
 	}
 
-	// Pause at t0+30: the interval folds into the accumulator and
-	// time stops counting.
-	s.pause(t0.Add(30 * time.Second))
-	if !s.Paused || s.AccumulatedActiveSec != 30 {
-		t.Errorf("after pause: paused=%v accumulated=%v, want true/30", s.Paused, s.AccumulatedActiveSec)
-	}
-	if got := s.activeElapsed(t0.Add(9999 * time.Second)); got != 30 {
-		t.Errorf("activeElapsed while paused = %v, want 30", got)
-	}
-	if ph := s.phase(t0.Add(9999 * time.Second)); ph != "paused" {
-		t.Errorf("phase while paused = %q, want paused", ph)
+	// Window 1.
+	w1 := time.Now()
+	send(func(i int) *chainTask {
+		return ringTask("sess-w", rateMbps, winSec, w1, i == 0, ports[(i+1)%nodes])
+	})
+	waitSessionState(t, mgrs, "sess-w", "done", 60*time.Second)
+	checkSessionTotals(t, mgrs, "sess-w", winBytes)
+	afterW1 := totals()
+
+	// Between windows the server sends desired=paused: the done
+	// runs must revive into waiting (not disappear, not fail).
+	send(func(i int) *chainTask {
+		tk := ringTask("sess-w", rateMbps, winSec, w1, i == 0, ports[(i+1)%nodes])
+		tk.Desired = "paused"
+		tk.DeadlineUnix = 0
+		return tk
+	})
+	waitSessionState(t, mgrs, "sess-w", "waiting", 30*time.Second)
+
+	// Counters stay frozen during the gap.
+	gapBefore := totals()
+	time.Sleep(2 * time.Second)
+	gapAfter := totals()
+	for i := range mgrs {
+		moved := gapAfter[i] - gapBefore[i]
+		t.Logf("node%d moved %.3f MB during the waiting gap", i, moved/1e6)
+		if moved > 0.1*chainRateBytes(rateMbps) {
+			t.Errorf("node%d moved %.0f bytes while waiting, want < %.0f", i, moved, 0.1*chainRateBytes(rateMbps))
+		}
 	}
 
-	// Resume at t1: a new interval opens, deadline = t1 + 70 s.
-	t1 := t0.Add(5000 * time.Second)
-	s.resume(t1)
-	if s.Paused {
-		t.Fatal("session still paused after resume")
+	// Window 2: same session, fresh window — the runs revive and
+	// the totals accumulate to two windows' worth.
+	w2 := time.Now()
+	send(func(i int) *chainTask {
+		return ringTask("sess-w", rateMbps, winSec, w2, i == 0, ports[(i+1)%nodes])
+	})
+	waitSessionState(t, mgrs, "sess-w", "running", 30*time.Second)
+	waitSessionState(t, mgrs, "sess-w", "done", 60*time.Second)
+	checkSessionTotals(t, mgrs, "sess-w", 2*winBytes)
+	final := totals()
+	for i := range mgrs {
+		if final[i] < afterW1[i]*1.4 {
+			t.Errorf("node%d total %.2f MB after window 2, want clearly more than window 1 alone (%.2f MB)", i, final[i]/1e6, afterW1[i]/1e6)
+		}
 	}
-	if dl := s.deadline(); !dl.Equal(t1.Add(70 * time.Second)) {
-		t.Errorf("deadline after resume = %v, want %v", dl, t1.Add(70*time.Second))
+}
+
+// TestChainScheduleMath checks the server's weekly window math in
+// a fixed zone: same-day and overnight windows, weekday subsets,
+// next-start search, the manual pause override, and the per-window
+// total for an overnight window.
+func TestChainScheduleMath(t *testing.T) {
+	loc := time.FixedZone("TST", 9*60*60)
+	at := func(y int, mo time.Month, d, h, mi int) time.Time {
+		return time.Date(y, mo, d, h, mi, 0, 0, loc)
 	}
-	if ph := s.phase(t1.Add(69 * time.Second)); ph != "running" {
-		t.Errorf("phase 1 s before completion = %q, want running", ph)
+	// 2026-12-07 is a Monday; 12-08 Tue, 12-11 Fri, 12-14 Mon.
+	all := []int{1, 2, 3, 4, 5, 6, 7}
+
+	// (a) Same-day window 09:00-17:00, every day.
+	s := &chainSessionState{StartMin: 9 * 60, EndMin: 17 * 60, Weekdays: all}
+	if st, en, ok := s.windowAt(at(2026, 12, 7, 10, 0)); !ok || !st.Equal(at(2026, 12, 7, 9, 0)) || !en.Equal(at(2026, 12, 7, 17, 0)) {
+		t.Errorf("Mon 10:00 window = %v..%v ok=%v, want Mon 09:00..17:00", st, en, ok)
 	}
-	if ph := s.phase(t1.Add(70 * time.Second)); ph != "done" {
-		t.Errorf("phase at completion = %q, want done", ph)
+	if ph := s.phase(at(2026, 12, 7, 10, 0)); ph != "running" {
+		t.Errorf("phase Mon 10:00 = %q, want running", ph)
+	}
+	if _, _, ok := s.windowAt(at(2026, 12, 7, 18, 0)); ok {
+		t.Error("Mon 18:00 reported inside the 09:00-17:00 window")
+	}
+	if ph := s.phase(at(2026, 12, 7, 18, 0)); ph != "waiting" {
+		t.Errorf("phase Mon 18:00 = %q, want waiting", ph)
+	}
+	if ns := s.nextStart(at(2026, 12, 7, 18, 0)); !ns.Equal(at(2026, 12, 8, 9, 0)) {
+		t.Errorf("nextStart Mon 18:00 = %v, want Tue 09:00", ns)
+	}
+	if ns := s.nextStart(at(2026, 12, 7, 8, 0)); !ns.Equal(at(2026, 12, 7, 9, 0)) {
+		t.Errorf("nextStart Mon 08:00 = %v, want Mon 09:00", ns)
+	}
+	// Window start itself is inside; the end itself is not.
+	if _, _, ok := s.windowAt(at(2026, 12, 7, 9, 0)); !ok {
+		t.Error("Mon 09:00 (window start) not inside window")
+	}
+	if _, _, ok := s.windowAt(at(2026, 12, 7, 17, 0)); ok {
+		t.Error("Mon 17:00 (window end) reported inside window")
 	}
 
-	// Stop: the session disappears from the set at once and the
-	// tombstone is handed to members as a chain stop.
+	// (b) Overnight window Mondays 23:00-02:00.
+	o := &chainSessionState{StartMin: 23 * 60, EndMin: 2 * 60, Weekdays: []int{1}}
+	if got := o.windowLenMin(); got != 180 {
+		t.Errorf("overnight windowLenMin = %d, want 180", got)
+	}
+	if st, en, ok := o.windowAt(at(2026, 12, 8, 1, 0)); !ok || !st.Equal(at(2026, 12, 7, 23, 0)) || !en.Equal(at(2026, 12, 8, 2, 0)) {
+		t.Errorf("Tue 01:00 window = %v..%v ok=%v, want Mon 23:00..Tue 02:00", st, en, ok)
+	}
+	if ph := o.phase(at(2026, 12, 8, 1, 0)); ph != "running" {
+		t.Errorf("phase Tue 01:00 = %q, want running", ph)
+	}
+	if _, _, ok := o.windowAt(at(2026, 12, 8, 23, 30)); ok {
+		t.Error("Tue 23:30 reported inside the Monday overnight window")
+	}
+	if _, en, ok := o.windowAt(at(2026, 12, 7, 23, 30)); !ok || !en.Equal(at(2026, 12, 8, 2, 0)) {
+		t.Errorf("Mon 23:30 window end = %v ok=%v, want Tue 02:00", en, ok)
+	}
+	if ns := o.nextStart(at(2026, 12, 7, 22, 0)); !ns.Equal(at(2026, 12, 7, 23, 0)) {
+		t.Errorf("nextStart Mon 22:00 = %v, want Mon 23:00", ns)
+	}
+
+	// (c) Weekday subset: Mondays only, 09:00-10:00. From Friday
+	// noon the next start is the coming Monday.
+	sub := &chainSessionState{StartMin: 9 * 60, EndMin: 10 * 60, Weekdays: []int{1}}
+	if ns := sub.nextStart(at(2026, 12, 11, 12, 0)); !ns.Equal(at(2026, 12, 14, 9, 0)) {
+		t.Errorf("nextStart Fri 12:00 (Mon only) = %v, want Mon 2026-12-14 09:00", ns)
+	}
+	if _, _, ok := sub.windowAt(at(2026, 12, 9, 9, 30)); ok {
+		t.Error("Wed 09:30 reported inside a Monday-only window")
+	}
+
+	// (d) The manual pause override wins over an in-window moment,
+	// both in the phase and in the dispatched task.
+	p := &chainSessionState{
+		ID: "p", RateMbps: 10, StartMin: 0, EndMin: 23*60 + 59, Weekdays: all,
+		Members: []string{"n1", "n2"},
+		Addrs:   map[string]string{"n1": "127.0.0.1:1", "n2": "127.0.0.1:2"},
+	}
+	p.ManualPaused = true
+	if ph := p.phase(at(2026, 12, 7, 10, 0)); ph != "paused" {
+		t.Errorf("phase with manual pause in-window = %q, want paused", ph)
+	}
 	app := &App{
-		chainSessions:   map[string]*chainSessionState{"acct": s, "other": {ID: "other"}},
+		chainSessions:   map[string]*chainSessionState{"p": p},
+		chainTombstones: map[string]time.Time{},
+	}
+	resp := app.chainResponseFor("n1")
+	if len(resp.ChainTasks) != 1 || resp.ChainTasks[0].Desired != "paused" {
+		t.Errorf("tasks with manual pause = %+v, want one paused task", resp.ChainTasks)
+	}
+	p.ManualPaused = false
+	resp = app.chainResponseFor("n1")
+	if len(resp.ChainTasks) != 1 {
+		t.Fatalf("tasks after resume = %+v, want one task", resp.ChainTasks)
+	}
+	// (e) Per-window total for the 3 h overnight window at 10 Mbps.
+	if got := chainSessionTotalBytes(10, o.windowLenMin()*60); got != 27_000_000_000 {
+		t.Errorf("10 Mbps x 3h window total = %v bytes, want 27000000000", got)
+	}
+}
+
+// TestChainStopDeletesSession: stopping removes the session from
+// the set at once and the tombstone is handed to members as a
+// chain stop.
+func TestChainStopDeletesSession(t *testing.T) {
+	s := &chainSessionState{
+		ID: "stopme", RateMbps: 10, StartMin: 60, EndMin: 120, Weekdays: []int{1, 2, 3, 4, 5, 6, 7},
+		Members: []string{"n1", "n2"},
+		Addrs:   map[string]string{"n1": "127.0.0.1:1", "n2": "127.0.0.1:2"},
+	}
+	app := &App{
+		chainSessions:   map[string]*chainSessionState{"stopme": s, "other": {ID: "other"}},
 		chainTombstones: map[string]time.Time{},
 		chainFile:       filepath.Join(t.TempDir(), "chain-session.json"),
 	}
-	app.stopChainSession("acct")
-	if _, ok := app.chainSessions["acct"]; ok {
+	app.stopChainSession("stopme")
+	if _, ok := app.chainSessions["stopme"]; ok {
 		t.Error("stopped session still in the set")
 	}
 	if _, ok := app.chainSessions["other"]; !ok {
@@ -359,11 +501,21 @@ func TestChainSessionAccounting(t *testing.T) {
 	resp := app.chainResponseFor("n1")
 	found := false
 	for _, id := range resp.ChainStops {
-		if id == "acct" {
+		if id == "stopme" {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("chain_stops = %v, want it to contain %q", resp.ChainStops, "acct")
+		t.Errorf("chain_stops = %v, want it to contain %q", resp.ChainStops, "stopme")
+	}
+	// The persisted set no longer contains the stopped session.
+	app2 := &App{
+		chainSessions:   map[string]*chainSessionState{},
+		chainTombstones: map[string]time.Time{},
+		chainFile:       app.chainFile,
+	}
+	app2.loadChainSessions()
+	if _, ok := app2.chainSessions["stopme"]; ok {
+		t.Error("stopped session restored from disk")
 	}
 }
