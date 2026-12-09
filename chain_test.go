@@ -783,3 +783,151 @@ func TestChainPauseResumeSameWindow(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 }
+
+// TestChainInitiatorRXVisibleMidWindow checks that the initiator's
+// rx counter grows while the segment is still mid-window (streams
+// open, deadline far away): the stream coming back around the ring
+// must be accounted chunk by chunk as it is read, not in one lump
+// when the streams close at the deadline. Before the fix the panel
+// showed the initiator at rx=0 for the whole window, so a closed
+// ring was indistinguishable from a broken one.
+func TestChainInitiatorRXVisibleMidWindow(t *testing.T) {
+	const (
+		nodes    = 2
+		rateMbps = 40.0
+		durSec   = 30 // long window: the assertions below run mid-segment
+	)
+	mgrs, ports := makeRingManagers(t, nodes)
+	start := time.Now().Add(1 * time.Second)
+	for i := range mgrs {
+		mgrs[i].handleTasks([]*chainTask{
+			ringTask("test-midwindow", rateMbps, durSec, start, i == 0, ports[(i+1)%nodes]),
+		})
+	}
+	waitSessionState(t, mgrs, "test-midwindow", "running", 30*time.Second)
+
+	// Poll while the segment is mid-window: the initiator must
+	// already report received bytes from the returning stream.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		st, ok := findStatus(mgrs[0], "test-midwindow")
+		if !ok {
+			t.Fatal("initiator session missing from snapshot")
+		}
+		if st.State != "running" {
+			t.Fatalf("segment left the running state before the mid-window check: %s (err=%s)", st.State, st.Error)
+		}
+		rx := st.RXG * bytesPerG
+		if rx > 0 {
+			t.Logf("initiator mid-window rx = %.2f MB (tx = %.2f MB)", rx/1e6, st.TXG*bytesPerG/1e6)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("initiator rx still 0 mid-window (tx %.2f MB)", st.TXG*bytesPerG/1e6)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	// Stop the session so the test does not sit out the window.
+	for _, m := range mgrs {
+		m.handleStops([]string{"test-midwindow"})
+	}
+}
+
+// TestChainRingReformsAfterPeerRestart mirrors the second
+// production failure of 2026-12-10: mid-window, a relay's vpsmon
+// was restarted for an unrelated config change, severing its
+// streams. The initiator's generators died on write errors and
+// its returning streams EOF'd — and the run declared "done"
+// almost an hour before the deadline, because the initiator's
+// completion condition (unlike the relay's) had no deadline gate.
+// The done marker then blocked regeneration, so the whole ring
+// sat frozen for the rest of the window. Streams ending early
+// must be an early-ended segment, not completion: the initiator
+// may only finish "done" at the deadline, and within the window
+// the ring must re-form and traffic must resume.
+func TestChainRingReformsAfterPeerRestart(t *testing.T) {
+	const (
+		nodes    = 2
+		rateMbps = 40.0
+		winSec   = 24
+	)
+	mgrs, ports := makeRingManagers(t, nodes)
+	start := time.Now().Add(1 * time.Second)
+	for i := range mgrs {
+		mgrs[i].handleTasks([]*chainTask{
+			ringTask("sess-reform", rateMbps, winSec, start, i == 0, ports[(i+1)%nodes]),
+		})
+	}
+	waitSessionState(t, mgrs, "sess-reform", "running", 30*time.Second)
+	winDeadline := start.Add(winSec * time.Second)
+
+	// Let real traffic flow.
+	flowDeadline := time.Now().Add(10 * time.Second)
+	for {
+		st, _ := findStatus(mgrs[0], "sess-reform")
+		if st.TXG*bytesPerG > 1e6 {
+			break
+		}
+		if time.Now().After(flowDeadline) {
+			t.Fatalf("no traffic before the simulated restart: %+v", st)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// Simulate the relay's vpsmon restarting: every one of its
+	// streams is severed, while its run and the shared listener
+	// stay up (from the initiator's side this is exactly what a
+	// peer restart looks like).
+	mgrs[1].mu.Lock()
+	relayRun := mgrs[1].runs["sess-reform"]
+	mgrs[1].mu.Unlock()
+	if relayRun == nil {
+		t.Fatal("relay run missing")
+	}
+	relayRun.closeConns()
+
+	// Give the collapse a moment to settle (generators dying on
+	// write errors, returning streams draining), then take the
+	// baseline the re-formed ring must beat.
+	time.Sleep(1500 * time.Millisecond)
+	baseI, _ := findStatus(mgrs[0], "sess-reform")
+	baseR, _ := findStatus(mgrs[1], "sess-reform")
+	if baseI.State == "done" {
+		t.Fatalf("initiator settled in done mid-window after the peer restart (tx=%.2f MB)", baseI.TXG*bytesPerG/1e6)
+	}
+
+	// The ring must re-form inside the same window: initiator tx
+	// and relay rx resume growing, and the initiator must never
+	// sit in "done" before the deadline.
+	pollDeadline := time.Now().Add(12 * time.Second)
+	for {
+		stI, _ := findStatus(mgrs[0], "sess-reform")
+		stR, _ := findStatus(mgrs[1], "sess-reform")
+		if stI.State == "done" && time.Now().Before(winDeadline) {
+			t.Fatal("initiator reached done before the deadline after the peer restart")
+		}
+		if stI.TXG*bytesPerG > baseI.TXG*bytesPerG+0.3e6 &&
+			stR.RXG*bytesPerG > baseR.RXG*bytesPerG+0.3e6 {
+			t.Logf("ring re-formed mid-window: initiator tx %.2f -> %.2f MB, relay rx %.2f -> %.2f MB",
+				baseI.TXG*bytesPerG/1e6, stI.TXG*bytesPerG/1e6,
+				baseR.RXG*bytesPerG/1e6, stR.RXG*bytesPerG/1e6)
+			break
+		}
+		if time.Now().After(pollDeadline) {
+			t.Fatalf("ring did not re-form within the window: initiator %+v, relay %+v (baselines: initiator tx %.2f MB, relay rx %.2f MB)",
+				stI, stR, baseI.TXG*bytesPerG/1e6, baseR.RXG*bytesPerG/1e6)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	// After the deadline the segment completes normally, having
+	// moved a substantial share of the full window's traffic
+	// despite the mid-window collapse.
+	waitSessionState(t, mgrs, "sess-reform", "done", 60*time.Second)
+	stI, _ := findStatus(mgrs[0], "sess-reform")
+	wantBytes := chainRateBytes(rateMbps) * winSec
+	if got := stI.TXG * bytesPerG; got < wantBytes*0.5 {
+		t.Errorf("initiator tx %.0f bytes after completion, want at least half the full-window %.0f", got, wantBytes)
+	}
+}

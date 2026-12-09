@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
-	"io"
 	"net"
 	"sort"
 	"strings"
@@ -652,10 +651,32 @@ func (r *chainRun) step() bool {
 			if r.generating {
 				// Generators are streaming toward the deadline.
 			} else if genDoneClosed(r.genDone) && r.inDone >= chainStreams {
-				// Generated the full interval and the ring came
-				// back around: session complete.
-				r.finishLocked("done", "")
-				return true
+				if !deadline.IsZero() && !now.Before(deadline) {
+					// Generated the full interval and the ring
+					// came back around: session complete. Like
+					// the relay below, completion requires the
+					// deadline to have been reached — streams
+					// ending early is not completion.
+					r.finishLocked("done", "")
+					return true
+				}
+				// The generators and the returning streams all
+				// ended before the deadline: a peer went away
+				// mid-window (e.g. its vpsmon restarted) and the
+				// ring collapsed. Nothing failed on this node —
+				// the segment just ended early. Clear the spawn
+				// marker (the same invariant as the failed and
+				// paused early-end paths) and restart the
+				// inbound count for the fresh round, so the
+				// spawn logic below regenerates for the rest
+				// of the window. No epoch bump is needed:
+				// reaching this point means every inbound
+				// stream of the old round has already drained.
+				// If the peer is still down, the new dials
+				// exhaust their retry window and degrade to
+				// the ordinary failed path.
+				r.spawnDeadline = time.Time{}
+				r.inDone = 0
 			}
 		} else {
 			// Relay: complete once every stream of this segment
@@ -673,9 +694,10 @@ func (r *chainRun) step() bool {
 	// the one the previous generators already served to
 	// completion. Segments that ended early clear the marker — a
 	// failed segment in finishLocked, a paused segment where it
-	// settles into "paused" above — so a revival or a resume
-	// inside the same window may generate again for that same
-	// deadline.
+	// settles into "paused" above, and a segment whose ring
+	// collapsed mid-window where that is detected above — so a
+	// revival, a resume, or a re-formed ring inside the same
+	// window may generate again for that same deadline.
 	if r.state == "running" && r.desired == "running" && r.task != nil && r.task.IsInitiator &&
 		!r.generating && !now.Before(r.startAt) && !deadline.IsZero() && now.Before(deadline) &&
 		deadline.After(r.spawnDeadline) {
@@ -834,9 +856,22 @@ func (r *chainRun) serveInbound(conn net.Conn, br *bufio.Reader, epoch int) {
 		return
 	}
 	if task.IsInitiator {
-		n, _ := io.CopyBuffer(io.Discard, br, make([]byte, chainChunkSize))
-		r.rx.Add(uint64(n))
-		return
+		// Discard what came back around the ring, counting each
+		// chunk as it is read — the same accounting granularity as
+		// the relay branch below — so the initiator's rx grows live
+		// during the window instead of landing in one lump when the
+		// streams close at the deadline (which made a closed ring
+		// look identical to a broken one on the panel).
+		buf := make([]byte, chainChunkSize)
+		for {
+			n, rerr := br.Read(buf)
+			if n > 0 {
+				r.rx.Add(uint64(n))
+			}
+			if rerr != nil {
+				return
+			}
+		}
 	}
 
 	// Relay: open the onward leg, then forward with pacing.

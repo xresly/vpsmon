@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strconv"
@@ -193,31 +194,60 @@ func readNetDev() map[string]netCounters {
 	return out
 }
 
+// parseDefaultRouteV4 returns the interface holding the first IPv4
+// default route in /proc/net/route content, or "" if there is none.
+// Entries on lo are skipped: a "default" on loopback is not a way out.
+func parseDefaultRouteV4(r io.Reader) string {
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		// Iface Destination Gateway ... ; default = 00000000
+		if len(fields) >= 2 && fields[1] == "00000000" && fields[0] != "lo" {
+			return fields[0]
+		}
+	}
+	return ""
+}
+
+// parseDefaultRouteV6 returns the interface holding the first IPv6
+// default route in /proc/net/ipv6_route content, or "" if there is
+// none. Entries on lo are skipped: on IPv6-primary boxes (no IPv4
+// default in the main table, e.g. IPv4 egress via a policy-routed
+// tunnel) the kernel lists lo pseudo-default entries with metric
+// ffffffff ahead of the real default, and counting loopback traffic
+// is never what "auto" means.
+func parseDefaultRouteV6(r io.Reader) string {
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		// dest(32 hex) plen ... iface is last field; default = all zero, plen 00
+		if len(fields) >= 10 && fields[0] == "00000000000000000000000000000000" && fields[1] == "00" {
+			if iface := fields[len(fields)-1]; iface != "lo" {
+				return iface
+			}
+		}
+	}
+	return ""
+}
+
 // defaultInterface finds the interface holding the IPv4 or IPv6 default route.
 func defaultInterface() string {
-	for _, path := range []string{"/proc/net/route", "/proc/net/ipv6_route"} {
-		f, err := os.Open(path)
+	for _, cand := range []struct {
+		path  string
+		parse func(io.Reader) string
+	}{
+		{"/proc/net/route", parseDefaultRouteV4},
+		{"/proc/net/ipv6_route", parseDefaultRouteV6},
+	} {
+		f, err := os.Open(cand.path)
 		if err != nil {
 			continue
 		}
-		sc := bufio.NewScanner(f)
-		for sc.Scan() {
-			fields := strings.Fields(sc.Text())
-			if path == "/proc/net/route" {
-				// Iface Destination Gateway ... ; default = 00000000
-				if len(fields) >= 2 && fields[1] == "00000000" {
-					f.Close()
-					return fields[0]
-				}
-			} else {
-				// ipv6_route: dest(32 hex) plen ... iface is last field; default = all zero, plen 00
-				if len(fields) >= 10 && fields[0] == "00000000000000000000000000000000" && fields[1] == "00" {
-					f.Close()
-					return fields[len(fields)-1]
-				}
-			}
-		}
+		iface := cand.parse(f)
 		f.Close()
+		if iface != "" {
+			return iface
+		}
 	}
 	return ""
 }
