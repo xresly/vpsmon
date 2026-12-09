@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -52,6 +53,10 @@ type Report struct {
 	DiskUsedG  float64       `json:"disk_used_g"`
 	DiskPct    float64       `json:"disk_pct"`
 	Traffic    TrafficReport `json:"traffic"`
+	// Traffic chain additions (see chain.go): the address the
+	// previous ring hop should dial, and this node's chain status.
+	ChainAddr string      `json:"chain_addr,omitempty"`
+	Chain     chainStatus `json:"chain"`
 }
 
 // ---------- persistent accounting state ----------
@@ -356,28 +361,31 @@ func (a *agentState) buildReport(cfg *ClientConfig, now time.Time) Report {
 	return rep
 }
 
-func sendReport(cfg *ClientConfig, rep Report) error {
+// sendReport posts one report and returns the response body: the
+// server's reply doubles as the traffic-chain command channel (see
+// chain.go), so the caller parses it for an optional chain task.
+func sendReport(cfg *ClientConfig, rep Report) ([]byte, error) {
 	b, err := json.Marshal(rep)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	url := cfg.ServerURL + "/api/report"
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(b))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+cfg.Token)
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("server returned %s", resp.Status)
+		return nil, fmt.Errorf("server returned %s", resp.Status)
 	}
-	return nil
+	return io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 }
 
 // ---------- agent lifecycle (start/stop under the daemon) ----------
@@ -437,7 +445,7 @@ func (s *agentStatus) stopGen(g uint64) {
 // node even when it reports to a remote server. onAdvance, when non-nil,
 // is called with the new next-reset moment after a cycle rollover so
 // the caller can persist it back to the config.
-func runAgent(ctx context.Context, cfg ClientConfig, stateFile string, status *agentStatus, gen uint64, selfSink func(Report), onAdvance func(string)) {
+func runAgent(ctx context.Context, cfg ClientConfig, stateFile string, status *agentStatus, gen uint64, selfSink func(Report), onAdvance func(string), chainMgr *chainManager) {
 	status.startGen(gen)
 	defer status.stopGen(gen)
 
@@ -473,13 +481,32 @@ func runAgent(ctx context.Context, cfg ClientConfig, stateFile string, status *a
 	}
 	report := func(t time.Time) {
 		rep := state.buildReport(&cfg, t)
-		err := sendReport(&cfg, rep)
+		if chainMgr != nil && cfg.ChainEnabled {
+			chainMgr.setListenPort(cfg.ChainListenPort)
+			rep.ChainAddr = cfg.chainAddr()
+			rep.Chain = chainMgr.snapshot()
+		}
+		body, err := sendReport(&cfg, rep)
 		status.setReport(rep, err)
 		if selfSink != nil {
 			selfSink(rep)
 		}
 		if err != nil {
 			log.Printf("vpsmon: report failed: %v", err)
+			return
+		}
+		// The report response is the chain command channel: it may
+		// carry a chain task or a stop for the current session.
+		if chainMgr != nil && cfg.ChainEnabled && len(body) > 0 {
+			var rr reportResponse
+			if jerr := json.Unmarshal(body, &rr); jerr == nil {
+				if rr.ChainStop != "" {
+					chainMgr.stop(rr.ChainStop)
+				}
+				if rr.Chain != nil {
+					chainMgr.handleTask(rr.Chain)
+				}
+			}
 		}
 	}
 	report(time.Now())

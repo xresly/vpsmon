@@ -111,7 +111,7 @@ else
     # ---- 全新安装：交互配置 WebUI ----
     echo
     echo "配置 WebUI（回车用默认值）："
-    DEF_PORT="$(shuf -i 20000-50000 -n 1 2>/dev/null || echo 2053)"
+    DEF_PORT="$(shuf -i 20000-50000 -n 1 2>/dev/null || echo 48096)"
     PANEL_PORT="$(ask 'WebUI 端口' "${DEF_PORT}")"
     PANEL_USER="$(ask 'WebUI 用户名' "admin")"
     DEF_PASS="$(tr -dc 'a-zA-Z0-9' < /dev/urandom | head -c 12)"

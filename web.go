@@ -18,6 +18,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("/", a.requireAuth(a.handleDashboard))
 	mux.HandleFunc("/client", a.requireAuth(a.handleClient))
 	mux.HandleFunc("/client/reseed", a.requireAuth(a.handleReseed))
+	mux.HandleFunc("/chain", a.requireAuth(a.handleChain))
 	mux.HandleFunc("/server", a.requireAuth(a.handleServerPage))
 	mux.HandleFunc("/server/gentoken", a.requireAuth(a.handleGenIngestToken))
 	mux.HandleFunc("/settings", a.requireAuth(a.handleSettings))
@@ -47,7 +48,7 @@ func (a *App) currentSession(r *http.Request) *session {
 func (a *App) requireAuth(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" && r.URL.Path != "/client" && r.URL.Path != "/server" &&
-			r.URL.Path != "/settings" && r.URL.Path != "/logout" &&
+			r.URL.Path != "/chain" && r.URL.Path != "/settings" && r.URL.Path != "/logout" &&
 			!strings.HasPrefix(r.URL.Path, "/client/") && !strings.HasPrefix(r.URL.Path, "/server/") &&
 			!strings.HasPrefix(r.URL.Path, "/settings/") && !strings.HasPrefix(r.URL.Path, "/nodes/") {
 			http.NotFound(w, r)
@@ -184,8 +185,10 @@ func (a *App) handleReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.store.put(rep)
+	// The reply doubles as the traffic-chain command channel: it
+	// may carry the reporting node's chain task or a stop notice.
 	w.Header().Set("Content-Type", "application/json")
-	fmt.Fprint(w, `{"ok":true}`)
+	_ = json.NewEncoder(w).Encode(a.chainResponseFor(rep.Node))
 }
 
 func (a *App) handleNodes(w http.ResponseWriter, r *http.Request) {
@@ -310,6 +313,10 @@ func (a *App) handleClient(w http.ResponseWriter, r *http.Request) {
 		c.Interface = fStr(r, "interface", c.Interface)
 		c.SampleIntervalSec = fInt(r, "sample_interval_sec", c.SampleIntervalSec)
 		c.ReportIntervalSec = fInt(r, "report_interval_sec", c.ReportIntervalSec)
+		c.ChainEnabled = fBool(r, "chain_enabled")
+		c.ChainListenPort = fInt(r, "chain_listen_port", c.ChainListenPort)
+		// Assigned directly (not via fStr) so the field can be cleared.
+		c.ChainPublicAddr = strings.TrimSpace(r.FormValue("chain_public_addr"))
 		nc.applyDefaults()
 		if err := a.updateCfg(&nc); err != nil {
 			http.Error(w, "保存失败: "+err.Error(), http.StatusInternalServerError)

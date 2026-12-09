@@ -3,11 +3,38 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 )
+
+// chainAddr returns the address this node advertises to the ring:
+// the host:port the previous hop should dial. The user may configure
+// a bare host (or bare IP); the listen port is appended then. An
+// empty result means the node does not advertise an address (chain
+// disabled, or no public address configured).
+func (c *ClientConfig) chainAddr() string {
+	if !c.ChainEnabled {
+		return ""
+	}
+	addr := strings.TrimSpace(c.ChainPublicAddr)
+	if addr == "" {
+		return ""
+	}
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return addr // already host:port
+	}
+	port := c.ChainListenPort
+	if port <= 0 {
+		port = 48097
+	}
+	if ip := net.ParseIP(strings.Trim(addr, "[]")); ip != nil && strings.Contains(addr, ":") {
+		return fmt.Sprintf("[%s]:%d", strings.Trim(addr, "[]"), port) // bare IPv6 literal needs brackets
+	}
+	return fmt.Sprintf("%s:%d", addr, port)
+}
 
 // dtLayout is the canonical storage format for datetimes in the
 // config and reports: minute precision, local time.
@@ -46,6 +73,10 @@ type WebConfig struct {
 type ServerConfig struct {
 	Enabled     bool   `json:"enabled"`
 	IngestToken string `json:"ingest_token"`
+	// ChainOrder is the saved ring member order (node names, one per
+	// line) for the traffic chain; written when a chain session is
+	// started from the /chain page.
+	ChainOrder string `json:"chain_order"`
 }
 
 type ClientConfig struct {
@@ -61,6 +92,12 @@ type ClientConfig struct {
 	Interface         string  `json:"interface"`
 	SampleIntervalSec int     `json:"sample_interval_sec"`
 	ReportIntervalSec int     `json:"report_interval_sec"`
+
+	// Traffic chain (see chain.go): this node can take part in a
+	// ring that passes a generated stream from node to node.
+	ChainEnabled    bool   `json:"chain_enabled"`
+	ChainListenPort int    `json:"chain_listen_port"` // port the previous hop dials into
+	ChainPublicAddr string `json:"chain_public_addr"` // host[:port] the previous hop should dial; "" = do not advertise
 }
 
 type AppConfig struct {
@@ -76,7 +113,7 @@ func (c *AppConfig) applyDefaults() {
 		c.Version = 1
 	}
 	if c.Web.Port <= 0 || c.Web.Port > 65535 {
-		c.Web.Port = 2053
+		c.Web.Port = 48096
 	}
 	if c.Web.Username == "" {
 		c.Web.Username = "admin"
@@ -86,6 +123,9 @@ func (c *AppConfig) applyDefaults() {
 	}
 	if c.Client.ReportIntervalSec <= 0 {
 		c.Client.ReportIntervalSec = 15
+	}
+	if c.Client.ChainEnabled && c.Client.ChainListenPort == 0 {
+		c.Client.ChainListenPort = 48097
 	}
 	if c.Client.TrafficMode == "" {
 		c.Client.TrafficMode = "both"

@@ -123,7 +123,11 @@ nav button{background:none;border:0;color:#9aa4b2;cursor:pointer;font-size:14px}
 small{color:#9aa4b2}
 .card{background:#1a222c;border-radius:10px;padding:18px;max-width:640px}
 label{display:block;font-size:13px;color:#9aa4b2;margin:12px 0 4px}
-input[type=text],input[type=password],input[type=number],select{width:100%;box-sizing:border-box;padding:10px;border-radius:6px;border:1px solid #374151;background:#0f1419;color:#e6e6e6;font-size:16px}
+input[type=text],input[type=password],input[type=number],select,textarea{width:100%;box-sizing:border-box;padding:10px;border-radius:6px;border:1px solid #374151;background:#0f1419;color:#e6e6e6;font-size:16px}
+textarea{font-family:inherit;line-height:1.5}
+table.ct{border-collapse:collapse;width:100%;font-size:13px}
+table.ct th,table.ct td{border-bottom:1px solid #232d38;padding:7px 8px;text-align:left;white-space:nowrap}
+table.ct th{color:#9aa4b2;font-weight:600}
 input[type=checkbox]{transform:scale(1.2);margin-right:8px}
 button.btn{margin-top:16px;padding:9px 18px;min-height:44px;border:0;border-radius:6px;background:#2563eb;color:#fff;cursor:pointer;font-size:15px}
 button.alt{background:#374151}
@@ -150,7 +154,7 @@ nav button{font-size:14px;padding:9px 6px}
 
 func navHTML(active, csrf string) string {
 	items := []struct{ href, name string }{
-		{"/", "看板"}, {"/client", "客户端"}, {"/server", "服务端"}, {"/settings", "设置"},
+		{"/", "看板"}, {"/client", "客户端"}, {"/server", "服务端"}, {"/chain", "流量链"}, {"/settings", "设置"},
 	}
 	s := "<nav>"
 	for _, it := range items {
@@ -308,6 +312,16 @@ var clientTmpl = template.Must(template.New("client").Funcs(funcMap).Parse(`
 <input type="number" name="sample_interval_sec" value="{{.Cfg.SampleIntervalSec}}">
 <label>汇报间隔（秒）</label>
 <input type="number" name="report_interval_sec" value="{{.Cfg.ReportIntervalSec}}">
+<h2>流量链</h2>
+<div class="hint">流量链把几台机器串成一个环，轮流传递一段生成的数据流，让环上每台同时消耗上行和下行流量。在服务端的「流量链」页统一设置速率与时长、确认总流量后启动，本机只需在这里启用并填好公开地址。</div>
+<label><input type="checkbox" name="chain_enabled" {{if .Cfg.ChainEnabled}}checked{{end}}>启用流量链</label>
+<label>监听端口（上一跳连进来的端口，留空保存后自动填 48097）</label>
+<input type="number" name="chain_listen_port" value="{{.Cfg.ChainListenPort}}">
+<div class="hint">这个端口必须能被环上的上一台机器访问到（防火墙要放行）。</div>
+<label>公开地址（上一跳拨入用的地址：域名或 IP，可带端口）</label>
+<input type="text" name="chain_public_addr" value="{{.Cfg.ChainPublicAddr}}" placeholder="如 node.example.com 或 1.2.3.4:48097">
+<div class="hint">只填主机名/IP 时，汇报时会自动补上监听端口。IPv6 地址请写成 [addr]:port 或裸地址（会自动加括号）。留空 = 不对外公布地址，环上的上一台将无法连入。</div>
+{{if and .Cfg.ChainEnabled .Last}}<div class="hint">本机链状态：{{if .Last.Chain.State}}{{.Last.Chain.State}}{{else}}idle{{end}} · 本会话 ↓ {{gu .Last.Chain.RXG}} · ↑ {{gu .Last.Chain.TXG}}{{if .Last.Chain.Error}} · 错误：{{.Last.Chain.Error}}{{end}}</div>{{end}}
 <button class="btn" type="submit">保存并生效</button>
 </form>
 <h2>重新播种</h2>
@@ -426,6 +440,91 @@ func renderSettings(w http.ResponseWriter, s *session, d settingsData) {
 		return
 	}
 	fmt.Fprint(w, page("/settings", s.CSRF, body.s))
+}
+
+// ---------- chain page ----------
+
+var chainTmpl = template.Must(template.New("chain").Funcs(funcMap).Parse(`
+<h1>流量链</h1>
+<div class="sub">把几台机器串成一个环，传递一段生成的数据流：环上每台同时消耗下行 + 上行。先设速率和时长，确认总流量后再开始；传输到时自动停止。</div>
+{{if .HasSession}}
+<div class="card" style="margin-bottom:18px;max-width:760px">
+<div>当前会话 <code>{{.Sess.ID}}</code> · 状态 <b>{{.Phase}}</b> · 速率 {{printf "%g" .Sess.RateMbps}} Mbps · 时长 {{.Sess.DurationSec}} 秒 · 开始于 {{.Sess.StartAt.Format "01-02 15:04:05"}}</div>
+<div style="margin-top:6px">每台预计消耗（上下行合计）<b>{{gu .PerNodeG}}</b> · 全环合计 <b>{{gu .RingG}}</b>{{if eq .Phase "running"}} · 已进行 {{.ElapsedSec}} 秒 · 剩余约 {{.RemainingSec}} 秒{{end}}</div>
+{{if or (eq .Phase "scheduled") (eq .Phase "running")}}
+<form method="post" action="/chain" onsubmit="return confirm('停止当前流量链会话？')">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="step" value="stop">
+<button class="btn alt" type="submit">停止会话</button>
+</form>
+{{end}}
+<table class="ct" style="margin-top:12px">
+<tr><th>成员</th><th>拨入地址</th><th>链状态</th><th>↓ 接收</th><th>↑ 发送</th></tr>
+{{range .Rows}}<tr><td>{{.Name}}</td><td>{{if .Addr}}{{.Addr}}{{else}}-{{end}}</td><td>{{if .HasReport}}{{.State}}{{else}}无汇报{{end}}</td><td>{{gu .RXG}}</td><td>{{gu .TXG}}</td></tr>{{end}}
+</table>
+</div>
+{{end}}
+{{if .PrepError}}<div class="err">{{.PrepError}}</div>{{end}}
+{{if and .Prepared (not .PrepError)}}
+<div class="card" style="margin-bottom:18px;max-width:760px">
+<h2 style="margin-top:0">确认传输量</h2>
+<div>速率 <b>{{printf "%g" .PrepRate}} Mbps</b> · 时长 <b>{{printf "%g" .PrepDurMin}} 分钟</b> · 成员 {{len .PrepRows}} 台</div>
+<div style="margin-top:6px">每台消耗（上下行合计）<b>{{gu .PrepPerNodeG}}</b> · 全环合计 <b>{{gu .PrepRingG}}</b></div>
+<div class="hint" style="margin-top:6px">计算口径：每台接收 速率×时长 的数据、再原样发出同样多，所以合计 = 2 × 速率 × 时长。确认后会话将在约 30 秒后开始（留给各客户端一次汇报的时间）。</div>
+<table class="ct" style="margin-top:10px">
+<tr><th>成员（按环顺序）</th><th>拨入地址</th><th>提示</th></tr>
+{{range .PrepRows}}<tr><td>{{.Name}}</td><td>{{if .Addr}}{{.Addr}}{{else}}-{{end}}</td><td>{{if .Warn}}<span style="color:#fca5a5">{{.Warn}}</span>{{else}}就绪{{end}}</td></tr>{{end}}
+</table>
+{{if .PrepHasWarn}}<div class="hint" style="margin-top:8px;color:#fca5a5">有成员存在问题：缺地址的成员会被上一跳连不上、整环会失败。请先到对应机器的「客户端」页启用流量链并填好公开地址，等它汇报一次后再开始。</div>{{end}}
+<form method="post" action="/chain">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="step" value="start">
+<input type="hidden" name="rate_mbps" value="{{printf "%g" .PrepRate}}">
+<input type="hidden" name="duration_min" value="{{printf "%g" .PrepDurMin}}">
+<textarea name="members" style="display:none">{{.PrepMembers}}</textarea>
+<button class="btn" type="submit">确认并开始</button>
+</form>
+</div>
+{{end}}
+<form method="post" action="/chain" class="card" style="max-width:760px">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="step" value="prepare">
+<label>速率（Mbps）</label>
+<input type="number" step="any" min="0" name="rate_mbps" id="chRate" value="{{printf "%g" .DefaultRate}}">
+<label>时长（分钟）</label>
+<input type="number" step="any" min="0" name="duration_min" id="chDur" value="{{printf "%g" .DefaultDurMin}}">
+<label>环成员顺序（每行一个节点名，或逗号分隔；第一个是发起方，最后一台连回第一台）</label>
+<textarea name="members" id="chMembers" rows="6">{{.Order}}</textarea>
+<div class="hint">预计消耗：每台（上下行合计）<b id="chPerNode">-</b> · 全环合计 <b id="chRing">-</b>（按当前成员数估算，下一步确认页会按实际名单再算一次）</div>
+<button class="btn" type="submit">下一步：计算并确认</button>
+</form>
+<script>
+function chFmt(g){if(!(g>0))return "0 G";if(g<1){var m=g*1024;return (m<10?m.toFixed(1):Math.round(m))+" M"}return (g<10?g.toFixed(2):g.toFixed(1))+" G"}
+function chCalc(){
+ var rate=parseFloat(document.getElementById('chRate').value)||0;
+ var dur=parseFloat(document.getElementById('chDur').value)||0;
+ var lines=document.getElementById('chMembers').value.split(/[\n,]+/).map(function(s){return s.trim()}).filter(function(s){return s});
+ var per=2*(rate*1e6/8)*(dur*60)/Math.pow(1024,3);
+ document.getElementById('chPerNode').textContent=chFmt(per);
+ document.getElementById('chRing').textContent=chFmt(per*lines.length);
+}
+['chRate','chDur','chMembers'].forEach(function(id){var el=document.getElementById(id);el.addEventListener('input',chCalc)});
+chCalc();
+</script>`))
+
+type chainView struct {
+	chainPageData
+	CSRF string
+}
+
+func renderChain(w http.ResponseWriter, s *session, d chainPageData) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	body := &strBuf{}
+	if err := chainTmpl.Execute(body, chainView{d, s.CSRF}); err != nil {
+		http.Error(w, "render error", http.StatusInternalServerError)
+		return
+	}
+	fmt.Fprint(w, page("/chain", s.CSRF, body.s))
 }
 
 // ---------- generic message page ----------

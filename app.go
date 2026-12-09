@@ -138,6 +138,13 @@ type App struct {
 	agentCancel context.CancelFunc
 	agentGen    uint64
 
+	// Traffic chain: one client-side engine (survives agent
+	// restarts) plus the server-side current session.
+	chainMgr  *chainManager
+	chainMu   sync.Mutex
+	chainSess *chainSessionState
+	chainFile string
+
 	selfMu sync.RWMutex
 	self   *nodeEntry
 
@@ -155,9 +162,13 @@ func newApp(cfgPath string, cfg *AppConfig) *App {
 		sessions: map[string]*session{},
 		fails:    map[string][]time.Time{},
 		agent:    &agentStatus{},
+		chainMgr: newChainManager(),
 	}
 	if cfg.StateFile != "" {
-		a.store.setFile(filepath.Join(filepath.Dir(cfg.StateFile), "server-nodes.json"))
+		dir := filepath.Dir(cfg.StateFile)
+		a.store.setFile(filepath.Join(dir, "server-nodes.json"))
+		a.chainFile = filepath.Join(dir, "chain-session.json")
+		a.loadChainSession()
 	}
 	return a
 }
@@ -215,7 +226,7 @@ func (a *App) applyClient() {
 		if err := a.updateCfg(&cp); err != nil {
 			log.Printf("vpsmon: persisting next reset: %v", err)
 		}
-	})
+	}, a.chainMgr)
 }
 
 // reseedClient resets the agent's traffic accounting: deletes the

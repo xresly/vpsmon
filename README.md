@@ -41,7 +41,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/xresly/vpsmon/main/install.sh)
 2. **在一台机器上开启服务端**：进入「服务端」页，勾选启用，记下上报 token
    （ingest token，也可以点随机生成）。
 3. **在每台被监控的机器上开启客户端**：进入「客户端」页，勾选启用，填：
-   - 服务端地址：服务端的面板地址，到端口为止，如 `https://1.2.3.4:2053`
+   - 服务端地址：服务端的面板地址，到端口为止，如 `https://1.2.3.4:48096`
    - 上报 token：第 2 步那个 token
    - 节点名：任意，如 `acck-hkstd`
    - 流量配额（G）、下次重置日期（精确到分）、到期时间（精确到分）
@@ -60,6 +60,27 @@ bash <(curl -Ls https://raw.githubusercontent.com/xresly/vpsmon/main/install.sh)
 
 只读 API：`GET /api/nodes`，用设置页里的 API token（`Authorization: Bearer <token>`）
 或登录会话访问，返回同样的 JSON 数据，方便接日报/告警脚本。
+
+## 流量链
+
+把几台装了 vpsmon 的机器串成一个环，轮流传递一段生成的数据流
+（4 条并行 TCP 流），让环上每台同时消耗下行和上行流量：
+
+1. 在每台要入环的机器上打开「客户端」页的「流量链」一节：勾选启用、
+   填监听端口（默认 48097）和公开地址（上一跳拨入用的域名/IP，可带端口；
+   只填主机时自动补监听端口）。**每台的监听端口必须能被环上的上一台
+   访问到**，记得在防火墙放行。
+2. 到服务端的「流量链」页：填速率（Mbps）和时长（分钟）、按环顺序
+   填成员节点名（第一个是发起方，最后一台连回第一台），点下一步。
+3. 确认页会先算出**每台消耗（上下行合计）**和**全环合计**：
+   每台先收到 `速率 × 时长` 的数据、再原样发出同样多，所以
+   每台合计字节 = `2 × (速率 Mbps × 10⁶ / 8) × 时长秒`，界面按
+   1 G = 1024³ 字节换算成 G 显示。核对无误再点「确认并开始」。
+4. 会话在约 30 秒后开始（留给各客户端一次汇报领取任务），到时自动
+   停止；「流量链」页能看每台的实时状态与收发量，中途也能手动停止。
+
+任务是通过各客户端原本的汇报通道下发的（服务端在汇报响应里带任务），
+不需要额外的控制连接。速率上限 1000 Mbps，时长上限 24 小时。
 
 ## 操作说明
 
@@ -101,7 +122,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/xresly/vpsmon/main/install.sh)
 git clone https://github.com/xresly/vpsmon.git
 cd vpsmon
 go build -ldflags "-s -w" -o vpsmon .
-./vpsmon init -config ./vpsmon.json -port 2053 -username admin -password '改成你的密码'
+./vpsmon init -config ./vpsmon.json -port 48096 -username admin -password '改成你的密码'
 ./vpsmon run -config ./vpsmon.json
 ```
 
@@ -116,6 +137,9 @@ systemctl daemon-reload
 
 ## 版本
 
+- v1.6.0：新增「流量链」——多台机器串成环形传递生成数据流，按设定
+  速率与时长同时消耗各台上下行流量；服务端页先算总流量、确认后启动，
+  任务经汇报通道下发，到时自动停止。
 - v1.5.1：默认节奏调整——采样间隔与汇报间隔默认均为 15 秒；
   看板自动刷新改为每 30 秒。
 - v1.5.0：看板改版为节点卡片（剩余流量大字、周期进度条、CPU/内存/磁盘

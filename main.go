@@ -26,7 +26,7 @@ import (
 	"syscall"
 )
 
-const version = "1.5.2"
+const version = "1.6.0"
 
 // bytesPerG — all traffic figures in config, reports and the
 // dashboard are in G (1 G = 1024^3 bytes).
@@ -114,7 +114,7 @@ func runInit(args []string) {
 	var port int
 	var force bool
 	fs.StringVar(&cfgPath, "config", "/etc/vpsmon/config.json", "config path")
-	fs.IntVar(&port, "port", 2053, "webui port")
+	fs.IntVar(&port, "port", 48096, "webui port")
 	fs.StringVar(&username, "username", "admin", "panel username")
 	fs.StringVar(&password, "password", "", "panel password (empty = generate)")
 	fs.StringVar(&ingest, "ingest-token", "", "ingest token (empty = generate)")
