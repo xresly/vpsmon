@@ -1,6 +1,8 @@
 # vpsmon 发版流水线：推一个 v* 格式的 tag（如 v1.6.0）即自动
 # 跑测试、交叉编译 amd64 / arm64 两个二进制、生成 GitHub Release
 # 并把两个二进制和 SHA256SUMS.txt 作为附件上传。
+# 若同名 Release 已存在（例如先在网页上手动建好），最后一步改为
+# 用 --clobber 覆盖上传附件，不再报错失败。
 #
 # 附件名与 install.sh 的下载地址保持一致：
 #   https://github.com/xresly/vpsmon/releases/download/<tag>/vpsmon-linux-amd64
@@ -49,11 +51,17 @@ jobs:
           sha256sum vpsmon-linux-amd64 vpsmon-linux-arm64 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            --title "${GITHUB_REF_NAME}" \
-            --generate-notes \
-            vpsmon-linux-amd64 vpsmon-linux-arm64 SHA256SUMS.txt
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "Release ${GITHUB_REF_NAME} already exists; uploading assets with --clobber."
+            gh release upload "${GITHUB_REF_NAME}" \
+              vpsmon-linux-amd64 vpsmon-linux-arm64 SHA256SUMS.txt --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes \
+              vpsmon-linux-amd64 vpsmon-linux-arm64 SHA256SUMS.txt
+          fi
