@@ -15,19 +15,24 @@ import (
 
 // ---------- traffic chain ("流量链"): client engine ----------
 //
-// Several vpsmon nodes form a ring and pass a generated data stream
-// around it, so every node on the ring spends both download and
-// upload traffic. The panel (see chainserver.go) creates sessions
+// Several vpsmon nodes form a path and pass a generated data
+// stream along it, spending traffic on every hop. The member list
+// configured on the panel decides the topology: if the last entry
+// repeats the first, the path is a ring — members[0] (the
+// initiator) generates at the session rate, relays forward what
+// arrives, and the initiator discards what comes back, so every
+// node spends both download and upload. Otherwise the path is a
+// one-way line: the initiator generates, relays forward, and the
+// last node (the sink) receives and discards without sending
+// anything back. The panel (see chainserver.go) creates sessions
 // and hands each member its tasks inside the ordinary /api/report
 // response — no new inbound channel to the server is needed.
 //
 // A node may take part in several sessions at once. All of them
 // share one TCP listener: the stream handshake carries the session
 // id, and the accept loop demultiplexes streams to the owning
-// session's run. Within a session, data flows one way around the
-// ring in chainStreams parallel streams: members[0] (the
-// initiator) generates at the session rate, relays forward what
-// arrives, and the initiator discards what comes back.
+// session's run. Within a session, data flows one way along the
+// path in chainStreams parallel streams.
 //
 // Sessions are recurring scheduled tasks: the server evaluates
 // each session's weekly window schedule and hands the current
@@ -71,17 +76,32 @@ var chainDialRetryWindow = 60 * time.Second
 // chainTask is one node's assignment for one session, delivered by
 // the server inside the /api/report response under "chain_tasks".
 type chainTask struct {
-	SessionID   string  `json:"session_id"`
-	Token       string  `json:"token"`
-	RateMbps    float64 `json:"rate_mbps"`
-	StartAt     string  `json:"start_at"` // RFC3339: current window start, or the next window start while waiting
-	IsInitiator bool    `json:"is_initiator"`
-	NextAddr    string  `json:"next_addr"` // dial address of the next ring member
-	Desired     string  `json:"desired"`   // "running" | "paused"
+	SessionID string  `json:"session_id"`
+	Token     string  `json:"token"`
+	RateMbps  float64 `json:"rate_mbps"`
+	StartAt   string  `json:"start_at"` // RFC3339: current window start, or the next window start while waiting
+	// Mode is the session topology: "ring" | "line". Empty means
+	// ring (tasks from a pre-1.9 server), so an old task can never
+	// be misread as a line.
+	Mode        string `json:"mode,omitempty"`
+	IsInitiator bool   `json:"is_initiator"`
+	// IsSink marks the last node of a line: it receives and
+	// discards, and has no next hop (NextAddr is empty).
+	IsSink   bool   `json:"is_sink,omitempty"`
+	NextAddr string `json:"next_addr"` // dial address of the next member; empty for a line sink
+	Desired  string `json:"desired"`   // "running" | "paused"
 	// DeadlineUnix is the end of the current window as Unix
 	// seconds; 0 when the session is not in a window (desired
 	// is "paused" then).
 	DeadlineUnix int64 `json:"deadline_unix"`
+}
+
+// mode resolves the task's topology, defaulting to ring.
+func (t *chainTask) mode() string {
+	if t.Mode == "line" {
+		return "line"
+	}
+	return "ring"
 }
 
 // chainStatus is one session's state on this node, as carried in
@@ -116,6 +136,19 @@ func chainSessionTotalBytes(rateMbps float64, durationSec int) float64 {
 	return 2 * chainRateBytes(rateMbps) * float64(durationSec)
 }
 
+// chainNodeWindowBytes is one node's expected traffic in one
+// window of winSec at a session rate, by role: the stream carries
+// rate*winSec bytes in each direction the node takes part in.
+// Ring members and line relays take part in both directions (2x);
+// a line's initiator only sends and its sink only receives (1x).
+func chainNodeWindowBytes(rateMbps float64, winSec int, mode string, idx, n int) float64 {
+	one := chainRateBytes(rateMbps) * float64(winSec)
+	if mode == "line" && n >= 2 && (idx == 0 || idx == n-1) {
+		return one
+	}
+	return 2 * one
+}
+
 func validateChainTask(t *chainTask) error {
 	if t.SessionID == "" || t.Token == "" {
 		return fmt.Errorf("chain task missing session_id/token")
@@ -127,7 +160,16 @@ func validateChainTask(t *chainTask) error {
 	if err != nil {
 		return fmt.Errorf("chain start_at %q: %w", t.StartAt, err)
 	}
-	if t.NextAddr == "" {
+	if t.Mode != "" && t.Mode != "ring" && t.Mode != "line" {
+		return fmt.Errorf("chain mode %q unknown", t.Mode)
+	}
+	if t.IsInitiator && t.IsSink {
+		return fmt.Errorf("chain task is both initiator and sink")
+	}
+	if t.IsSink && t.mode() != "line" {
+		return fmt.Errorf("chain sink outside line mode")
+	}
+	if t.NextAddr == "" && !t.IsSink {
 		return fmt.Errorf("chain task has no next_addr")
 	}
 	if t.Desired != "" && t.Desired != "running" && t.Desired != "paused" {
@@ -650,6 +692,23 @@ func (r *chainRun) step() bool {
 		if r.task != nil && r.task.IsInitiator {
 			if r.generating {
 				// Generators are streaming toward the deadline.
+			} else if r.task.mode() == "line" {
+				// Line initiator: nothing ever flows back, so
+				// there are no returning streams to wait for —
+				// the segment completes when generation has
+				// ended at the deadline. Generation ending
+				// earlier (a leg died quietly) is an
+				// early-ended segment, not completion: clear
+				// the spawn marker — the same invariant as
+				// the ring paths — so the spawn logic below
+				// regenerates for the rest of the window.
+				if genDoneClosed(r.genDone) {
+					if !deadline.IsZero() && !now.Before(deadline) {
+						r.finishLocked("done", "")
+						return true
+					}
+					r.spawnDeadline = time.Time{}
+				}
 			} else if genDoneClosed(r.genDone) && r.inDone >= chainStreams {
 				if !deadline.IsZero() && !now.Before(deadline) {
 					// Generated the full interval and the ring
@@ -677,6 +736,14 @@ func (r *chainRun) step() bool {
 				// the ordinary failed path.
 				r.spawnDeadline = time.Time{}
 				r.inDone = 0
+			}
+		} else if r.task != nil && r.task.IsSink {
+			// Sink (the end of a line): it completes the way a
+			// relay does — once every stream it accepted has
+			// drained and the deadline has been reached.
+			if r.inDone >= chainStreams && !deadline.IsZero() && !now.Before(deadline) {
+				r.finishLocked("done", "")
+				return true
 			}
 		} else {
 			// Relay: complete once every stream of this segment
@@ -837,8 +904,10 @@ func (r *chainRun) tryAccept(conn net.Conn, br *bufio.Reader, token string) bool
 }
 
 // serveInbound serves one accepted stream of this session: the
-// initiator discards what came back around the ring, a relay dials
-// onward and forwards with pacing, until EOF.
+// ring initiator discards what came back around the ring and a
+// line sink discards what it received (it is the end of the line
+// and never dials onward); a relay dials onward and forwards with
+// pacing, until EOF.
 func (r *chainRun) serveInbound(conn net.Conn, br *bufio.Reader, epoch int) {
 	defer func() {
 		r.untrackConn(conn)
@@ -855,13 +924,13 @@ func (r *chainRun) serveInbound(conn net.Conn, br *bufio.Reader, epoch int) {
 	if task == nil {
 		return
 	}
-	if task.IsInitiator {
-		// Discard what came back around the ring, counting each
-		// chunk as it is read — the same accounting granularity as
-		// the relay branch below — so the initiator's rx grows live
-		// during the window instead of landing in one lump when the
-		// streams close at the deadline (which made a closed ring
-		// look identical to a broken one on the panel).
+	if task.IsInitiator || task.IsSink {
+		// Discard what arrived, counting each chunk as it is
+		// read — the same accounting granularity as the relay
+		// branch below — so the rx counter grows live during
+		// the window instead of landing in one lump when the
+		// streams close at the deadline (which made a closed
+		// ring look identical to a broken one on the panel).
 		buf := make([]byte, chainChunkSize)
 		for {
 			n, rerr := br.Read(buf)

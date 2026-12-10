@@ -26,7 +26,7 @@ import (
 	"syscall"
 )
 
-const version = "1.8.2"
+const version = "1.9.0"
 
 // bytesPerG — all traffic figures in config, reports and the
 // dashboard are in G (1 G = 1024^3 bytes).

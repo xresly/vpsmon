@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -71,6 +73,38 @@ func TestValidateChainTask(t *testing.T) {
 	bad.Desired = "sideways"
 	if err := validateChainTask(&bad); err == nil {
 		t.Error("unknown desired accepted")
+	}
+	// Line mode: the sink legitimately has no next hop.
+	sink := *good
+	sink.Mode = "line"
+	sink.IsSink = true
+	sink.NextAddr = ""
+	if err := validateChainTask(&sink); err != nil {
+		t.Errorf("valid line sink task rejected: %v", err)
+	}
+	// A line initiator still needs its next hop.
+	bad = sink
+	bad.IsSink = false
+	bad.IsInitiator = true
+	if err := validateChainTask(&bad); err == nil {
+		t.Error("line initiator without next_addr accepted")
+	}
+	// A sink only exists at the end of a line.
+	bad = sink
+	bad.Mode = "ring"
+	if err := validateChainTask(&bad); err == nil {
+		t.Error("sink in ring mode accepted")
+	}
+	// No node is both ends of the path.
+	bad = sink
+	bad.IsInitiator = true
+	if err := validateChainTask(&bad); err == nil {
+		t.Error("initiator+sink task accepted")
+	}
+	bad = *good
+	bad.Mode = "circle"
+	if err := validateChainTask(&bad); err == nil {
+		t.Error("unknown mode accepted")
 	}
 }
 
@@ -929,5 +963,277 @@ func TestChainRingReformsAfterPeerRestart(t *testing.T) {
 	wantBytes := chainRateBytes(rateMbps) * winSec
 	if got := stI.TXG * bytesPerG; got < wantBytes*0.5 {
 		t.Errorf("initiator tx %.0f bytes after completion, want at least half the full-window %.0f", got, wantBytes)
+	}
+}
+
+// TestChainTopology checks the member-list topology rule: the
+// only legal duplicate is the last entry repeating the first
+// (a ring); everything else with a duplicate, or fewer than two
+// distinct nodes, is rejected.
+func TestChainTopology(t *testing.T) {
+	cases := []struct {
+		list       []string
+		wantMode   string
+		wantUnique []string
+		wantErr    bool
+	}{
+		{[]string{"A", "B", "C", "A"}, "ring", []string{"A", "B", "C"}, false},
+		{[]string{"A", "B", "C"}, "line", []string{"A", "B", "C"}, false},
+		{[]string{"A", "B"}, "line", []string{"A", "B"}, false},
+		{[]string{"A", "B", "A"}, "ring", []string{"A", "B"}, false},
+		{[]string{"A", "B", "B"}, "", nil, true},
+		{[]string{"A", "B", "C", "B"}, "", nil, true},
+		{[]string{"A", "B", "C", "A", "A"}, "", nil, true},
+		{[]string{"A", "A"}, "", nil, true},
+		{[]string{"A"}, "", nil, true},
+		{nil, "", nil, true},
+	}
+	for _, c := range cases {
+		mode, unique, errText := chainTopology(c.list)
+		if c.wantErr {
+			if errText == "" {
+				t.Errorf("chainTopology(%v) accepted, want rejection", c.list)
+			}
+			continue
+		}
+		if errText != "" {
+			t.Errorf("chainTopology(%v) rejected: %s", c.list, errText)
+			continue
+		}
+		if mode != c.wantMode {
+			t.Errorf("chainTopology(%v) mode = %q, want %q", c.list, mode, c.wantMode)
+		}
+		if len(unique) != len(c.wantUnique) {
+			t.Errorf("chainTopology(%v) unique = %v, want %v", c.list, unique, c.wantUnique)
+			continue
+		}
+		for i := range unique {
+			if unique[i] != c.wantUnique[i] {
+				t.Errorf("chainTopology(%v) unique = %v, want %v", c.list, unique, c.wantUnique)
+				break
+			}
+		}
+		// The session methods must agree with the free function.
+		s := &chainSessionState{Members: c.list}
+		if s.mode() != c.wantMode {
+			t.Errorf("session mode for %v = %q, want %q", c.list, s.mode(), c.wantMode)
+		}
+		if got := s.uniqueMembers(); len(got) != len(c.wantUnique) {
+			t.Errorf("session uniqueMembers for %v = %v, want %v", c.list, got, c.wantUnique)
+		}
+	}
+	// Role-aware per-node window bytes: at 10 Mbps over 60 s one
+	// direction is 75 MB; ring members and line relays spend 2x,
+	// line ends spend 1x.
+	one := chainRateBytes(10) * 60
+	if got := chainNodeWindowBytes(10, 60, "ring", 0, 3); got != 2*one {
+		t.Errorf("ring initiator window bytes = %v, want %v", got, 2*one)
+	}
+	if got := chainNodeWindowBytes(10, 60, "line", 0, 3); got != one {
+		t.Errorf("line initiator window bytes = %v, want %v", got, one)
+	}
+	if got := chainNodeWindowBytes(10, 60, "line", 1, 3); got != 2*one {
+		t.Errorf("line relay window bytes = %v, want %v", got, 2*one)
+	}
+	if got := chainNodeWindowBytes(10, 60, "line", 2, 3); got != one {
+		t.Errorf("line sink window bytes = %v, want %v", got, one)
+	}
+	if got := chainPathWindowBytes(10, 60, "line", 3); got != 4*one {
+		t.Errorf("line path total = %v, want %v", got, 4*one)
+	}
+	if got := chainPathWindowBytes(10, 60, "ring", 3); got != 6*one {
+		t.Errorf("ring path total = %v, want %v", got, 6*one)
+	}
+}
+
+// TestChainDispatchByTopology checks the tasks the server builds
+// from a stored member list: a line gives the last member a sink
+// task with no next hop and no wrap; a stored ring list (trailing
+// repeat) wraps the last distinct node's next hop to the first.
+func TestChainDispatchByTopology(t *testing.T) {
+	addrs := map[string]string{"A": "addr-a", "B": "addr-b", "C": "addr-c"}
+	mk := func(members []string) *App {
+		s := &chainSessionState{
+			ID: "t", Token: "tok", RateMbps: 10,
+			StartMin: 0, EndMin: 23*60 + 59, Weekdays: []int{1, 2, 3, 4, 5, 6, 7},
+			Members: members, Addrs: addrs,
+		}
+		return &App{
+			chainSessions:   map[string]*chainSessionState{"t": s},
+			chainTombstones: map[string]time.Time{},
+		}
+	}
+	taskFor := func(app *App, node string) *chainTask {
+		resp := app.chainResponseFor(node)
+		if len(resp.ChainTasks) != 1 {
+			t.Fatalf("tasks for %s = %d, want 1", node, len(resp.ChainTasks))
+		}
+		return resp.ChainTasks[0]
+	}
+
+	line := mk([]string{"A", "B", "C"})
+	if tk := taskFor(line, "A"); tk.Mode != "line" || !tk.IsInitiator || tk.IsSink || tk.NextAddr != "addr-b" {
+		t.Errorf("line A task = %+v, want line initiator -> addr-b", tk)
+	}
+	if tk := taskFor(line, "B"); tk.Mode != "line" || tk.IsInitiator || tk.IsSink || tk.NextAddr != "addr-c" {
+		t.Errorf("line B task = %+v, want line relay -> addr-c", tk)
+	}
+	if tk := taskFor(line, "C"); tk.Mode != "line" || tk.IsInitiator || !tk.IsSink || tk.NextAddr != "" {
+		t.Errorf("line C task = %+v, want line sink with no next hop", tk)
+	}
+
+	ring := mk([]string{"A", "B", "C", "A"})
+	if tk := taskFor(ring, "A"); tk.Mode != "ring" || !tk.IsInitiator || tk.IsSink || tk.NextAddr != "addr-b" {
+		t.Errorf("ring A task = %+v, want ring initiator -> addr-b", tk)
+	}
+	if tk := taskFor(ring, "C"); tk.Mode != "ring" || tk.IsInitiator || tk.IsSink || tk.NextAddr != "addr-a" {
+		t.Errorf("ring C task = %+v, want ring relay wrapping -> addr-a", tk)
+	}
+}
+
+// TestChainLegacySessionLoadsAsLine: session files written before
+// topologies existed hold plain member lists (no trailing repeat).
+// The topology rule applies to them unchanged — they load and run
+// as LINE sessions, the last member becoming the sink — while a
+// stored list that does repeat its first entry loads as a ring.
+func TestChainLegacySessionLoadsAsLine(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "chain-session.json")
+	// The pre-1.9 on-disk shape, byte for byte in spirit: no
+	// topology field anywhere (there is none to omit — the mode
+	// is derived from the list).
+	payload := `{"sessions":[` +
+		`{"id":"legacy1","token":"tok1","rate_mbps":10,"start_min":60,"end_min":180,` +
+		`"weekdays":[1,2,3,4,5],"members":["acck-hkstd","56idc-finland","vps-upyun"],` +
+		`"addrs":{"acck-hkstd":"10.0.0.1:48097","56idc-finland":"10.0.0.2:48097","vps-upyun":"10.0.0.3:11409"},` +
+		`"created_at":"2026-12-10T00:33:18+09:00","manual_paused":false},` +
+		`{"id":"storedring","token":"tok2","rate_mbps":10,"start_min":60,"end_min":180,` +
+		`"weekdays":[1,2,3,4,5],"members":["n1","n2","n1"],` +
+		`"addrs":{"n1":"10.0.1.1:48097","n2":"10.0.1.2:48097"},` +
+		`"created_at":"2026-12-10T00:33:44+09:00","manual_paused":false}` +
+		`]}`
+	if err := os.WriteFile(file, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	app := &App{
+		chainSessions:   map[string]*chainSessionState{},
+		chainTombstones: map[string]time.Time{},
+		chainFile:       file,
+	}
+	app.loadChainSessions()
+	legacy, ok := app.chainSessions["legacy1"]
+	if !ok {
+		t.Fatal("legacy session not loaded")
+	}
+	if legacy.mode() != "line" {
+		t.Errorf("legacy session mode = %q, want line (its list has no trailing repeat)", legacy.mode())
+	}
+	ring, ok := app.chainSessions["storedring"]
+	if !ok {
+		t.Fatal("stored ring session not loaded")
+	}
+	if ring.mode() != "ring" {
+		t.Errorf("stored ring session mode = %q, want ring", ring.mode())
+	}
+
+	taskFor := func(node string) *chainTask {
+		resp := app.chainResponseFor(node)
+		for _, tk := range resp.ChainTasks {
+			if tk.SessionID == "legacy1" {
+				return tk
+			}
+		}
+		t.Fatalf("no legacy task for %s", node)
+		return nil
+	}
+	if tk := taskFor("acck-hkstd"); !tk.IsInitiator || tk.NextAddr != "10.0.0.2:48097" || tk.Mode != "line" {
+		t.Errorf("legacy first task = %+v, want line initiator -> finland", tk)
+	}
+	if tk := taskFor("vps-upyun"); !tk.IsSink || tk.NextAddr != "" {
+		t.Errorf("legacy last task = %+v, want sink with no next hop (no wrap to the first node)", tk)
+	}
+	// The persisted form is untouched by loading: reload the raw
+	// file and confirm the member list is exactly as written.
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f chainSessionsFile
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Sessions) != 2 || len(f.Sessions[0].Members) != 3 {
+		t.Errorf("persisted sessions changed on load: %+v", f.Sessions)
+	}
+}
+
+// lineTask builds the task the server would send one node of a
+// line session for one window segment.
+func lineTask(sessionID string, rateMbps float64, durSec int, start time.Time, role string, nextPort int) *chainTask {
+	tk := &chainTask{
+		SessionID:    sessionID,
+		Token:        "tok-" + sessionID,
+		RateMbps:     rateMbps,
+		StartAt:      start.Format(time.RFC3339),
+		Mode:         "line",
+		Desired:      "running",
+		DeadlineUnix: start.Add(time.Duration(durSec) * time.Second).Unix(),
+	}
+	switch role {
+	case "initiator":
+		tk.IsInitiator = true
+		tk.NextAddr = fmt.Sprintf("127.0.0.1:%d", nextPort)
+	case "relay":
+		tk.NextAddr = fmt.Sprintf("127.0.0.1:%d", nextPort)
+	case "sink":
+		tk.IsSink = true
+	}
+	return tk
+}
+
+// TestChainLineIntegration runs a real 3-node line on localhost:
+// node0 generates, node1 relays, node2 sinks. At 20 Mbps for 4 s
+// the initiator must send ~10 MB and receive exactly nothing, the
+// relay moves ~10 MB each way, and the sink receives ~10 MB and
+// sends exactly nothing.
+func TestChainLineIntegration(t *testing.T) {
+	const (
+		nodes    = 3
+		rateMbps = 20.0
+		durSec   = 4
+	)
+	wantBytes := chainRateBytes(rateMbps) * durSec // 10 MB, one direction
+
+	mgrs, ports := makeRingManagers(t, nodes)
+	start := time.Now().Add(1 * time.Second)
+	mgrs[0].handleTasks([]*chainTask{lineTask("test-line", rateMbps, durSec, start, "initiator", ports[1])})
+	mgrs[1].handleTasks([]*chainTask{lineTask("test-line", rateMbps, durSec, start, "relay", ports[2])})
+	mgrs[2].handleTasks([]*chainTask{lineTask("test-line", rateMbps, durSec, start, "sink", 0)})
+
+	waitSessionState(t, mgrs, "test-line", "done", 90*time.Second)
+
+	stI, _ := findStatus(mgrs[0], "test-line")
+	stR, _ := findStatus(mgrs[1], "test-line")
+	stS, _ := findStatus(mgrs[2], "test-line")
+	t.Logf("initiator rx=%.2f MB tx=%.2f MB; relay rx=%.2f MB tx=%.2f MB; sink rx=%.2f MB tx=%.2f MB (want ~%.1f MB per active direction)",
+		stI.RXG*bytesPerG/1e6, stI.TXG*bytesPerG/1e6,
+		stR.RXG*bytesPerG/1e6, stR.TXG*bytesPerG/1e6,
+		stS.RXG*bytesPerG/1e6, stS.TXG*bytesPerG/1e6, wantBytes/1e6)
+
+	if stI.RXG != 0 {
+		t.Errorf("line initiator rx = %v G, want exactly 0 (nothing flows back)", stI.RXG)
+	}
+	if stS.TXG != 0 {
+		t.Errorf("line sink tx = %v G, want exactly 0 (a sink never sends)", stS.TXG)
+	}
+	for name, got := range map[string]float64{
+		"initiator tx": stI.TXG * bytesPerG,
+		"relay rx":     stR.RXG * bytesPerG,
+		"relay tx":     stR.TXG * bytesPerG,
+		"sink rx":      stS.RXG * bytesPerG,
+	} {
+		if got < wantBytes*0.7 || got > wantBytes*1.3 {
+			t.Errorf("%s = %.0f bytes, want within 30%% of %.0f", name, got, wantBytes)
+		}
 	}
 }

@@ -446,11 +446,13 @@ func renderSettings(w http.ResponseWriter, s *session, d settingsData) {
 
 var chainTmpl = template.Must(template.New("chain").Funcs(funcMap).Parse(`
 <h1>流量链</h1>
-<div class="sub">把几台机器串成一个环，传递一段生成的数据流：环上每台同时消耗下行 + 上行。每条链是一个按周重复的定时任务：在设定的时间窗口内、勾选的星期里自动运行，直到停止并删除。可以同时运行多条链；暂停是窗口之外的手动覆盖（暂停后窗口内也不跑，继续后恢复按表运行），停止后即删除、不再显示。时间按面板服务器的本地时间（JST）计算。</div>
+<div class="sub">把几台机器按名单顺序串起来，传递一段生成的数据流。名单决定拓扑：最后一个成员与第一个相同 = 环形传输（每台收发双向）；不同 = 单向传输（发起方只发、末端只收、中继收发转发）。每条链是一个按周重复的定时任务：在设定的时间窗口内、勾选的星期里自动运行，直到停止并删除。可以同时运行多条链；暂停是窗口之外的手动覆盖（暂停后窗口内也不跑，继续后恢复按表运行），停止后即删除、不再显示。时间按面板服务器的本地时间（JST）计算。</div>
 {{range .Sessions}}
 <div class="card" style="margin-bottom:18px;max-width:760px">
 <div>会话 <code>{{.Sess.ID}}</code> · 状态 <b>{{.PhaseLabel}}</b> · 速率 {{printf "%g" .Sess.RateMbps}} Mbps · 窗口 {{.WindowText}} · 重复 {{.WeekdayText}}</div>
-<div style="margin-top:6px">每个窗口每台预计消耗（上下行合计）<b>{{gu .PerWindowG}}</b> · 每周每台 <b>{{gu .PerWeekG}}</b>（成员的收发量为各窗口累计）</div>
+<div style="margin-top:4px">路径 {{.PathText}}</div>
+{{if eq .Mode "line"}}<div style="margin-top:6px">每个窗口：发起方发送 <b>{{gu .EndWinG}}</b> · 末端接收 <b>{{gu .EndWinG}}</b> · 中继每台（上下行合计）<b>{{gu .PerWindowG}}</b> · 全程合计 <b>{{gu .TotalWinG}}</b> · 每周全程 <b>{{gu .TotalWeekG}}</b>（成员的收发量为各窗口累计）</div>
+{{else}}<div style="margin-top:6px">每个窗口每台预计消耗（上下行合计）<b>{{gu .PerWindowG}}</b> · 每周每台 <b>{{gu .PerWeekG}}</b>（成员的收发量为各窗口累计）</div>{{end}}
 <div style="margin-top:8px">
 {{if .Sess.ManualPaused}}
 <form method="post" action="/chain" style="display:inline">
@@ -475,8 +477,8 @@ var chainTmpl = template.Must(template.New("chain").Funcs(funcMap).Parse(`
 </form>
 </div>
 <table class="ct" style="margin-top:12px">
-<tr><th>成员</th><th>拨入地址</th><th>链状态</th><th>↓ 接收</th><th>↑ 发送</th></tr>
-{{range .Rows}}<tr><td>{{.Name}}</td><td>{{if .Addr}}{{.Addr}}{{else}}-{{end}}</td><td>{{if .HasReport}}{{.State}}{{else}}无汇报{{end}}</td><td>{{gu .RXG}}</td><td>{{gu .TXG}}</td></tr>{{end}}
+<tr><th>成员</th><th>角色</th><th>拨入地址</th><th>链状态</th><th>↓ 接收</th><th>↑ 发送</th></tr>
+{{range .Rows}}<tr><td>{{.Name}}</td><td>{{.Role}}</td><td>{{if .Addr}}{{.Addr}}{{else}}-{{end}}</td><td>{{if .HasReport}}{{.State}}{{else}}无汇报{{end}}</td><td>{{gu .RXG}}</td><td>{{gu .TXG}}</td></tr>{{end}}
 </table>
 </div>
 {{end}}
@@ -485,13 +487,15 @@ var chainTmpl = template.Must(template.New("chain").Funcs(funcMap).Parse(`
 <div class="card" style="margin-bottom:18px;max-width:760px">
 <h2 style="margin-top:0">确认传输量</h2>
 <div>速率 <b>{{printf "%g" .PrepRate}} Mbps</b> · 窗口 <b>{{.PrepWindowText}}</b> · 重复 <b>{{.PrepWeekdayText}}</b> · 成员 {{len .PrepRows}} 台</div>
-<div style="margin-top:6px">每个窗口每台消耗（上下行合计）<b>{{gu .PrepPerWindowG}}</b> · 全环 <b>{{gu .PrepRingWinG}}</b>；每周每台 <b>{{gu .PrepPerWeekG}}</b> · 全环 <b>{{gu .PrepRingWeekG}}</b></div>
-<div class="hint" style="margin-top:6px">计算口径：每个窗口内，每台接收 速率×窗口时长 的数据、再原样发出同样多，所以每台每窗合计 = 2 × 速率 × 窗口时长；每周 = 每窗 × 勾选的星期数。确认后任务按表运行：若当前正处于所选窗口内，各客户端下一次汇报时（约 15 秒内）即开始传输。</div>
+<div style="margin-top:4px">路径 {{.PrepPathText}}</div>
+{{if eq .PrepMode "line"}}<div style="margin-top:6px">每个窗口：发起方发送 <b>{{gu .PrepEndWinG}}</b> · 末端接收 <b>{{gu .PrepEndWinG}}</b> · 中继每台（上下行合计）<b>{{gu .PrepPerWindowG}}</b> · 全程 <b>{{gu .PrepRingWinG}}</b>；每周全程 <b>{{gu .PrepRingWeekG}}</b></div>
+{{else}}<div style="margin-top:6px">每个窗口每台消耗（上下行合计）<b>{{gu .PrepPerWindowG}}</b> · 全环 <b>{{gu .PrepRingWinG}}</b>；每周每台 <b>{{gu .PrepPerWeekG}}</b> · 全环 <b>{{gu .PrepRingWeekG}}</b></div>{{end}}
+<div class="hint" style="margin-top:6px">计算口径：窗口内数据流以设定速率沿名单顺序传递，每台在它参与的方向上各过一份（速率 × 窗口时长）：环形时每台收、发各一份，每台每窗合计 = 2 × 速率 × 窗口时长；单向时发起方只发一份、末端只收一份、中继收发各一份。全程为各台之和；每周 = 每窗 × 勾选的星期数。确认后任务按表运行：若当前正处于所选窗口内，各客户端下一次汇报时（约 15 秒内）即开始传输。</div>
 <table class="ct" style="margin-top:10px">
-<tr><th>成员（按环顺序）</th><th>拨入地址</th><th>提示</th></tr>
-{{range .PrepRows}}<tr><td>{{.Name}}</td><td>{{if .Addr}}{{.Addr}}{{else}}-{{end}}</td><td>{{if .Warn}}<span style="color:#fca5a5">{{.Warn}}</span>{{else}}就绪{{end}}</td></tr>{{end}}
+<tr><th>成员（按传输顺序）</th><th>角色</th><th>拨入地址</th><th>每窗预计</th><th>提示</th></tr>
+{{range .PrepRows}}<tr><td>{{.Name}}</td><td>{{.Role}}</td><td>{{if .Addr}}{{.Addr}}{{else}}-{{end}}</td><td>{{gu .ExpectWin}}</td><td>{{if .Warn}}<span style="color:#fca5a5">{{.Warn}}</span>{{else}}就绪{{end}}</td></tr>{{end}}
 </table>
-{{if .PrepHasWarn}}<div class="hint" style="margin-top:8px;color:#fca5a5">有成员存在问题：缺地址的成员会被上一跳连不上、整环会失败。请先到对应机器的「客户端」页启用流量链并填好公开地址，等它汇报一次后再开始。</div>{{end}}
+{{if .PrepHasWarn}}<div class="hint" style="margin-top:8px;color:#fca5a5">有成员存在问题：缺地址的成员会被上一跳连不上、整条链会失败。请先到对应机器的「客户端」页启用流量链并填好公开地址，等它汇报一次后再开始。</div>{{end}}
 <form method="post" action="/chain">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <input type="hidden" name="step" value="start">
@@ -515,9 +519,10 @@ var chainTmpl = template.Must(template.New("chain").Funcs(funcMap).Parse(`
 <input type="time" name="end_time" id="chEnd" value="{{.FormEnd}}">
 <label>重复（星期）</label>
 <div>{{range .WeekdayOpts}}<label style="display:inline-block;margin-right:12px"><input type="checkbox" name="weekday" value="{{.Val}}" {{if .Checked}}checked{{end}}>周{{.Label}}</label>{{end}}</div>
-<label>环成员顺序（每行一个节点名，或逗号分隔；第一个是发起方，最后一台连回第一台）</label>
+<label>成员顺序（每行一个节点名，或逗号分隔；第一个是发起方）</label>
 <textarea name="members" id="chMembers" rows="6">{{.Order}}</textarea>
-<div class="hint">预计消耗：每个窗口每台（上下行合计）<b id="chPerWindow">-</b> · 全环 <b id="chRingWindow">-</b>；每周每台 <b id="chPerWeek">-</b> · 全环 <b id="chRingWeek">-</b>（按当前成员数估算，下一步确认页会按实际名单再算一次）</div>
+<div class="hint">把第一个节点再加到末尾 = 环形传输；不加 = 单向传输，末端节点只接收。</div>
+<div class="hint">预计消耗（当前名单为 <b id="chMode">-</b>）：每个窗口发起方 <b id="chFirstWin">-</b> · 中继每台 <b id="chPerWindow">-</b> · 全程合计 <b id="chRingWindow">-</b>；每周全程 <b id="chRingWeek">-</b>（按当前名单估算，下一步确认页会按角色逐台列出）</div>
 <button class="btn" type="submit">下一步：计算并确认</button>
 </form>
 <script>
@@ -529,11 +534,15 @@ function chCalc(){
  var win=(s>=0&&e>=0)?(e-s+1440)%1440:0;
  var wd=document.querySelectorAll('input[name="weekday"]:checked').length;
  var lines=document.getElementById('chMembers').value.split(/[\n,]+/).map(function(x){return x.trim()}).filter(function(x){return x});
- var perWin=2*(rate*1e6/8)*(win*60)/Math.pow(1024,3);
- document.getElementById('chPerWindow').textContent=chFmt(perWin);
- document.getElementById('chRingWindow').textContent=chFmt(perWin*lines.length);
- document.getElementById('chPerWeek').textContent=chFmt(perWin*wd);
- document.getElementById('chRingWeek').textContent=chFmt(perWin*wd*lines.length);
+ var ring=lines.length>=3&&lines[lines.length-1]===lines[0];
+ var n=ring?lines.length-1:lines.length;
+ var unit=(rate*1e6/8)*(win*60)/Math.pow(1024,3);
+ var total=unit*(ring?2*n:Math.max(0,2*n-2));
+ document.getElementById('chMode').textContent=n<2?"-":(ring?"环形":"单向");
+ document.getElementById('chFirstWin').textContent=chFmt(ring?2*unit:unit);
+ document.getElementById('chPerWindow').textContent=chFmt(2*unit);
+ document.getElementById('chRingWindow').textContent=chFmt(total);
+ document.getElementById('chRingWeek').textContent=chFmt(total*wd);
 }
 ['chRate','chStart','chEnd','chMembers'].forEach(function(id){var el=document.getElementById(id);el.addEventListener('input',chCalc);el.addEventListener('change',chCalc)});
 document.querySelectorAll('input[name="weekday"]').forEach(function(el){el.addEventListener('change',chCalc)});

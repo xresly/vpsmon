@@ -29,6 +29,16 @@ import (
 // A stopped session is deleted immediately and never displayed;
 // a short-lived tombstone (kept in memory only) tells clients to
 // drop their run for it.
+//
+// The configured member list decides the session's topology, by
+// one rule applied to every session alike: if the last entry
+// repeats the first, the path is a ring (the last distinct node
+// dials back to the first); otherwise it is a one-way line (the
+// first node generates, the last node only receives). The mode is
+// always derived from the stored list, never stored separately,
+// so it cannot disagree with the list. Sessions created before
+// topologies existed have no trailing repeat in their lists, so
+// they run as lines until their list is edited.
 
 type chainSessionState struct {
 	ID        string            `json:"id"`
@@ -37,13 +47,81 @@ type chainSessionState struct {
 	StartMin  int               `json:"start_min"` // window start, minutes since midnight (local)
 	EndMin    int               `json:"end_min"`   // window end, minutes since midnight; < StartMin = crosses midnight
 	Weekdays  []int             `json:"weekdays"`  // ISO weekdays, sorted: 1=Mon .. 7=Sun
-	Members   []string          `json:"members"`
-	Addrs     map[string]string `json:"addrs"` // member -> dial address, snapshotted at start
+	Members   []string          `json:"members"`   // as configured; a ring repeats the first entry at the end
+	Addrs     map[string]string `json:"addrs"`     // member -> dial address, snapshotted at start
 	CreatedAt time.Time         `json:"created_at"`
 
 	// ManualPaused is the operator's pause override: while set,
 	// the session does not run even inside its windows.
 	ManualPaused bool `json:"manual_paused"`
+}
+
+// mode derives the session's topology from its stored member
+// list: "ring" when the last entry repeats the first (which
+// requires at least three entries), otherwise "line".
+func (s *chainSessionState) mode() string {
+	if len(s.Members) >= 3 && s.Members[len(s.Members)-1] == s.Members[0] {
+		return "ring"
+	}
+	return "line"
+}
+
+// uniqueMembers returns the distinct members in order: the
+// configured list minus the trailing repeat that marks a ring.
+func (s *chainSessionState) uniqueMembers() []string {
+	if s.mode() == "ring" {
+		return s.Members[:len(s.Members)-1]
+	}
+	return s.Members
+}
+
+// chainTopology validates a configured member list and derives
+// its topology and distinct member set. The only legal duplicate
+// is the last entry repeating the first (a ring); any other
+// duplicate, or fewer than two distinct nodes, is rejected.
+func chainTopology(list []string) (mode string, unique []string, errText string) {
+	if len(list) < 2 {
+		return "", nil, "至少需要 2 个成员"
+	}
+	mode = "line"
+	core := list
+	if len(list) >= 3 && list[len(list)-1] == list[0] {
+		mode = "ring"
+		core = list[:len(list)-1]
+	}
+	seen := map[string]bool{}
+	for _, m := range core {
+		if seen[m] {
+			return "", nil, "成员「" + m + "」在名单中重复出现：只有最后一个成员可以与第一个相同（表示环形），其余成员不能重复"
+		}
+		seen[m] = true
+	}
+	if len(core) < 2 {
+		return "", nil, "至少需要 2 个不同的成员"
+	}
+	return mode, core, ""
+}
+
+// chainPathText renders a session path with arrows and its
+// topology, e.g. "a → b → c → a（环形）" or "a → b → c（单向，c 只接收）".
+func chainPathText(mode string, configured []string) string {
+	p := strings.Join(configured, " → ")
+	if mode == "ring" {
+		return p + "（环形）"
+	}
+	return p + "（单向，" + configured[len(configured)-1] + " 只接收）"
+}
+
+// chainRoleLabel names a member's role by its position in the
+// distinct member list.
+func chainRoleLabel(mode string, idx, n int) string {
+	if idx == 0 {
+		return "发起方"
+	}
+	if mode == "line" && idx == n-1 {
+		return "末端（只接收）"
+	}
+	return "中继"
 }
 
 // chainWindowLenMin is the length of a start-to-end window in
@@ -175,6 +253,9 @@ func (a *App) loadChainSessions() {
 			s.StartMin == s.EndMin || len(s.Weekdays) == 0 || len(s.Members) < 2 {
 			continue
 		}
+		if _, _, terr := chainTopology(s.Members); terr != "" {
+			continue
+		}
 		a.chainSessions[s.ID] = s
 	}
 	if len(a.chainSessions) > 0 {
@@ -278,13 +359,27 @@ func (a *App) chainResponseFor(node string) reportResponse {
 		if !member {
 			continue
 		}
-		next := s.Members[(idx+1)%len(s.Members)]
+		// isMember finds the first occurrence, whose index in
+		// the configured list equals the index in the distinct
+		// list (a ring's repeat sits at the very end).
+		uniq := s.uniqueMembers()
 		task := &chainTask{
 			SessionID:   s.ID,
 			Token:       s.Token,
 			RateMbps:    s.RateMbps,
+			Mode:        s.mode(),
 			IsInitiator: idx == 0,
-			NextAddr:    s.Addrs[next],
+		}
+		if task.Mode == "line" {
+			if idx == len(uniq)-1 {
+				// The end of the line: receives and discards,
+				// no next hop.
+				task.IsSink = true
+			} else {
+				task.NextAddr = s.Addrs[uniq[idx+1]]
+			}
+		} else {
+			task.NextAddr = s.Addrs[uniq[(idx+1)%len(uniq)]]
 		}
 		if s.ManualPaused {
 			task.Desired = "paused"
@@ -314,6 +409,27 @@ type chainMemberRow struct {
 	Online    bool
 	HasReport bool
 	Warn      string
+	Role      string  // 发起方 | 中继 | 末端（只接收）
+	ExpectWin float64 // expected traffic in one window, G (by role)
+}
+
+// annotateChainRows fills each row's role and per-window expected
+// traffic from its position in the distinct member list.
+func annotateChainRows(rows []chainMemberRow, mode string, rateMbps float64, winSec int) {
+	for i := range rows {
+		rows[i].Role = chainRoleLabel(mode, i, len(rows))
+		rows[i].ExpectWin = chainNodeWindowBytes(rateMbps, winSec, mode, i, len(rows)) / bytesPerG
+	}
+}
+
+// chainPathTotals sums the per-node window expectations over the
+// distinct members: the whole path's traffic in one window.
+func chainPathWindowBytes(rateMbps float64, winSec int, mode string, n int) float64 {
+	total := 0.0
+	for i := 0; i < n; i++ {
+		total += chainNodeWindowBytes(rateMbps, winSec, mode, i, n)
+	}
+	return total
 }
 
 type chainSessionView struct {
@@ -322,8 +438,13 @@ type chainSessionView struct {
 	PhaseLabel  string
 	WindowText  string
 	WeekdayText string
-	PerWindowG  float64 // per node, per window (up+down)
+	Mode        string // ring | line
+	PathText    string
+	PerWindowG  float64 // per node, per window (up+down; a relay's figure in line mode)
 	PerWeekG    float64 // per node, per week (per window x selected weekdays)
+	EndWinG     float64 // one direction in one window (a line end node's figure)
+	TotalWinG   float64 // whole path, per window
+	TotalWeekG  float64 // whole path, per week
 	Rows        []chainMemberRow
 }
 
@@ -350,11 +471,14 @@ type chainPageData struct {
 	PrepWeekdays    []int
 	PrepWindowText  string
 	PrepWeekdayText string
+	PrepMode        string // ring | line
+	PrepPathText    string
 	PrepPerWindowG  float64
 	PrepPerWeekG    float64
-	PrepRingWinG    float64
-	PrepRingWeekG   float64
-	PrepMembers     string // raw member text, echoed into the confirm form
+	PrepEndWinG     float64 // one direction in one window (a line end node's figure)
+	PrepRingWinG    float64 // whole path, per window
+	PrepRingWeekG   float64 // whole path, per week
+	PrepMembers     string  // raw member text, echoed into the confirm form
 	PrepRows        []chainMemberRow
 	PrepHasWarn     bool
 	PrepError       string
@@ -403,6 +527,23 @@ func parseChainMembers(text string) []string {
 		name := strings.TrimSpace(part)
 		if name != "" && !seen[name] {
 			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// parseChainMemberList splits the member text into the ordered
+// list exactly as configured — duplicates are KEPT, because the
+// list itself carries the topology (a trailing repeat of the
+// first entry means a ring) and chainTopology decides which
+// duplicates are legal.
+func parseChainMemberList(text string) []string {
+	var out []string
+	for _, part := range strings.FieldsFunc(text, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == ','
+	}) {
+		if name := strings.TrimSpace(part); name != "" {
 			out = append(out, name)
 		}
 	}
@@ -525,15 +666,16 @@ func (a *App) handleChain(w http.ResponseWriter, r *http.Request) {
 
 // chainFormValues parses and validates the shared form fields of
 // the prepare/start steps. A node may take part in several
-// sessions, but never twice in the same ring (parseChainMembers
-// already dedups the list).
+// sessions; within one session the member list is taken as
+// configured and validated by chainTopology (the only legal
+// duplicate is the last entry repeating the first).
 func chainFormValues(r *http.Request) (rate float64, startMin, endMin int, weekdays []int, members []string, errText string) {
 	rate, _ = strconv.ParseFloat(strings.TrimSpace(r.FormValue("rate_mbps")), 64)
 	var okS, okE bool
 	startMin, okS = parseHHMM(r.FormValue("start_time"))
 	endMin, okE = parseHHMM(r.FormValue("end_time"))
 	weekdays = parseWeekdays(r)
-	members = parseChainMembers(r.FormValue("members"))
+	members = parseChainMemberList(r.FormValue("members"))
 	switch {
 	case rate <= 0 || rate > chainMaxRateMbps:
 		errText = "速率必须在 (0, 1000] Mbps 之间"
@@ -544,7 +686,11 @@ func chainFormValues(r *http.Request) (rate float64, startMin, endMin int, weekd
 	case len(weekdays) == 0:
 		errText = "至少选择一个星期"
 	case len(members) < 2:
-		errText = "环至少需要 2 个成员"
+		errText = "至少需要 2 个成员"
+	default:
+		if _, _, terr := chainTopology(members); terr != "" {
+			errText = terr
+		}
 	}
 	return rate, startMin, endMin, weekdays, members, errText
 }
@@ -564,14 +710,19 @@ func (a *App) chainPrepare(w http.ResponseWriter, r *http.Request, s *session) {
 		FormWeekdays: weekdays,
 	}
 	if errText == "" {
+		mode, unique, _ := chainTopology(members)
 		winSec := chainWindowLenMin(startMin, endMin) * 60
 		d.PrepWindowText = windowSummary(startMin, endMin)
 		d.PrepWeekdayText = weekdaySummary(weekdays)
+		d.PrepMode = mode
+		d.PrepPathText = chainPathText(mode, members)
 		d.PrepPerWindowG = chainSessionTotalBytes(rate, winSec) / bytesPerG
 		d.PrepPerWeekG = d.PrepPerWindowG * float64(len(weekdays))
-		d.PrepRingWinG = d.PrepPerWindowG * float64(len(members))
-		d.PrepRingWeekG = d.PrepPerWeekG * float64(len(members))
-		d.PrepRows = a.resolveChainRows(members, nil)
+		d.PrepEndWinG = chainRateBytes(rate) * float64(winSec) / bytesPerG
+		d.PrepRingWinG = chainPathWindowBytes(rate, winSec, mode, len(unique)) / bytesPerG
+		d.PrepRingWeekG = d.PrepRingWinG * float64(len(weekdays))
+		d.PrepRows = a.resolveChainRows(unique, nil)
+		annotateChainRows(d.PrepRows, mode, rate, winSec)
 		for _, row := range d.PrepRows {
 			if row.Warn != "" {
 				d.PrepHasWarn = true
@@ -602,8 +753,11 @@ func (a *App) chainStart(w http.ResponseWriter, r *http.Request, s *session) {
 	// Snapshot the dial addresses from the latest reports; a member
 	// without one gets an empty address and its task will fail on
 	// the previous hop — the confirmation page warned about this.
+	// The session stores the member list as configured (a ring
+	// keeps its trailing repeat); the topology is derived from it.
+	_, unique, _ := chainTopology(members)
 	addrs := map[string]string{}
-	for _, row := range a.resolveChainRows(members, nil) {
+	for _, row := range a.resolveChainRows(unique, nil) {
 		addrs[row.Name] = row.Addr
 	}
 	now := time.Now()
@@ -676,10 +830,16 @@ func (a *App) renderChainPage(w http.ResponseWriter, s *session, d chainPageData
 			Phase:       sess.phase(now),
 			WindowText:  windowSummary(sess.StartMin, sess.EndMin),
 			WeekdayText: weekdaySummary(sess.Weekdays),
+			Mode:        sess.mode(),
 		}
+		v.PathText = chainPathText(v.Mode, sess.Members)
 		winSec := sess.windowLenMin() * 60
 		v.PerWindowG = chainSessionTotalBytes(sess.RateMbps, winSec) / bytesPerG
 		v.PerWeekG = v.PerWindowG * float64(len(sess.Weekdays))
+		v.EndWinG = chainRateBytes(sess.RateMbps) * float64(winSec) / bytesPerG
+		uniq := sess.uniqueMembers()
+		v.TotalWinG = chainPathWindowBytes(sess.RateMbps, winSec, v.Mode, len(uniq)) / bytesPerG
+		v.TotalWeekG = v.TotalWinG * float64(len(sess.Weekdays))
 		switch v.Phase {
 		case "running":
 			_, en, _ := sess.windowAt(now)
@@ -693,7 +853,8 @@ func (a *App) renderChainPage(w http.ResponseWriter, s *session, d chainPageData
 		case "paused":
 			v.PhaseLabel = "已暂停（手动）"
 		}
-		v.Rows = a.resolveChainRows(sess.Members, sess)
+		v.Rows = a.resolveChainRows(uniq, sess)
+		annotateChainRows(v.Rows, v.Mode, sess.RateMbps, winSec)
 		d.Sessions = append(d.Sessions, v)
 	}
 	renderChain(w, s, d)
