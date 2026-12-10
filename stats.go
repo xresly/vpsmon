@@ -160,19 +160,15 @@ func diskUsage(path string) (totalB, usedB uint64, ok bool) {
 // ---------- network interfaces ----------
 
 type netCounters struct {
-	RX uint64
-	TX uint64
+	RX uint64 `json:"rx"`
+	TX uint64 `json:"tx"`
 }
 
-// readNetDev parses /proc/net/dev into per-interface byte counters.
-func readNetDev() map[string]netCounters {
+// parseNetDev parses /proc/net/dev content into per-interface byte
+// counters.
+func parseNetDev(r io.Reader) map[string]netCounters {
 	out := map[string]netCounters{}
-	f, err := os.Open("/proc/net/dev")
-	if err != nil {
-		return out
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		line := sc.Text()
 		i := strings.Index(line, ":")
@@ -192,6 +188,16 @@ func readNetDev() map[string]netCounters {
 		out[name] = netCounters{RX: rx, TX: tx}
 	}
 	return out
+}
+
+// readNetDev parses /proc/net/dev into per-interface byte counters.
+func readNetDev() map[string]netCounters {
+	f, err := os.Open("/proc/net/dev")
+	if err != nil {
+		return map[string]netCounters{}
+	}
+	defer f.Close()
+	return parseNetDev(f)
 }
 
 // parseDefaultRouteV4 returns the interface holding the first IPv4
@@ -306,14 +312,85 @@ func listInterfaces() []ifaceInfo {
 	return out
 }
 
-// pickInterfaces resolves the configured interface selection to a list of
-// real interfaces to sum. "auto" = the default-route interface; if that
-// cannot be determined, all non-virtual interfaces.
-func pickInterfaces(cfg *ClientConfig, dev map[string]netCounters) []string {
-	if cfg.Interface != "auto" && cfg.Interface != "" {
-		if _, ok := dev[cfg.Interface]; ok {
-			return []string{cfg.Interface}
+// parseInterfaceSetting parses the client "interface" setting. It
+// returns auto=true for "" and "auto" (count the default-route
+// interface), or the explicit list of interface names to sum for a
+// comma-separated value such as "eth0,eth1" — needed on machines
+// where IPv4 and IPv6 leave through different NICs, so no single
+// interface carries all the traffic. Whitespace around names is
+// trimmed and empty entries are ignored; duplicates, "auto" mixed
+// into a list, and implausible names are rejected so a typo fails
+// loudly instead of silently counting nothing (or counting one
+// interface twice).
+func parseInterfaceSetting(s string) (names []string, auto bool, err error) {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "auto" {
+		return nil, true, nil
+	}
+	seen := map[string]bool{}
+	for _, part := range strings.Split(s, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			continue
 		}
+		if name == "auto" {
+			return nil, false, fmt.Errorf("interface %q: auto 不能和网卡名混写（auto 表示只统计默认路由网卡）", s)
+		}
+		if !plausibleIfaceName(name) {
+			return nil, false, fmt.Errorf("interface %q: %q 不是合法的网卡名", s, name)
+		}
+		if seen[name] {
+			return nil, false, fmt.Errorf("interface %q: 网卡 %q 重复（重复会把同一份流量算两遍）", s, name)
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return nil, false, fmt.Errorf("interface %q: 没有写网卡名（应为 auto，或逗号分隔的网卡名如 eth0,eth1）", s)
+	}
+	return names, false, nil
+}
+
+// plausibleIfaceName reports whether name could be a Linux interface
+// name (IFNAMSIZ is 16 including the NUL; no slash, colon or space).
+func plausibleIfaceName(name string) bool {
+	if len(name) == 0 || len(name) > 15 {
+		return false
+	}
+	for i, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '_' || r == '-' || r == '.':
+			if i == 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validateInterfaceSetting checks a client "interface" value; used
+// at config load, in the WebUI save path and by `vpsmon init`.
+func validateInterfaceSetting(s string) error {
+	_, _, err := parseInterfaceSetting(s)
+	return err
+}
+
+// pickInterfaces resolves the configured interface selection to the
+// list of interfaces whose counters are summed. An explicit list is
+// returned as configured even if an interface is currently missing
+// from /proc/net/dev — the sampler treats a missing interface as
+// unchanged and keeps its baseline. "auto" = the default-route
+// interface; if that cannot be determined, all non-virtual
+// interfaces present.
+func pickInterfaces(cfg *ClientConfig, dev map[string]netCounters) []string {
+	if names, auto, err := parseInterfaceSetting(cfg.Interface); err == nil && !auto {
+		return names
+	} else if err != nil {
+		// Invalid values are rejected at config load / WebUI save;
+		// if one still gets here, count nothing rather than guess.
 		return nil
 	}
 	if d := defaultInterface(); d != "" {
@@ -323,27 +400,10 @@ func pickInterfaces(cfg *ClientConfig, dev map[string]netCounters) []string {
 	}
 	var names []string
 	for name := range dev {
-		skip := false
-		for _, p := range virtualPrefixes {
-			if strings.HasPrefix(name, p) {
-				skip = true
-				break
-			}
-		}
-		if !skip {
+		if !isVirtualIface(name) {
 			names = append(names, name)
 		}
 	}
+	sort.Strings(names)
 	return names
-}
-
-func sumCounters(dev map[string]netCounters, ifaces []string) netCounters {
-	var s netCounters
-	for _, n := range ifaces {
-		if c, ok := dev[n]; ok {
-			s.RX += c.RX
-			s.TX += c.TX
-		}
-	}
-	return s
 }

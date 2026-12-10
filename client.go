@@ -69,20 +69,30 @@ type minuteSample struct {
 }
 
 type agentState struct {
-	BootID       string   `json:"boot_id"`
-	Ifaces       []string `json:"ifaces"`
-	LastRawRX    uint64   `json:"last_raw_rx"`
-	LastRawTX    uint64   `json:"last_raw_tx"`
-	LifeRX       uint64   `json:"life_rx"`
-	LifeTX       uint64   `json:"life_tx"`
-	SeedBytes    float64  `json:"seed_bytes"` // initial used for the current cycle
-	NextReset    string   `json:"next_reset"` // effective next reset moment (dtLayout)
-	CfgNextReset string   `json:"cfg_next_reset"`
-	CycleStartRX uint64   `json:"cycle_start_rx"`
-	CycleStartTX uint64   `json:"cycle_start_tx"`
-	DayKey       string   `json:"day_key"`      // local date ("2006-01-02") the day baseline belongs to
-	DayStartRX   uint64   `json:"day_start_rx"` // LifeRX at the first sample of DayKey
-	DayStartTX   uint64   `json:"day_start_tx"` // LifeTX at the first sample of DayKey
+	BootID string   `json:"boot_id"`
+	Ifaces []string `json:"ifaces"`
+	// IfaceRaw holds the last-seen raw counters per counted
+	// interface, so each interface's delta is computed against its
+	// own baseline: an interface that appears later starts from
+	// its then-current counters (no spike), a missing one keeps
+	// its baseline, and a reset one contributes 0 for that sample.
+	// Deliberately no omitempty: a state file written by this
+	// version always carries the field (possibly {}), which is how
+	// sample() tells it apart from a pre-multi-interface state
+	// file that only has the summed LastRawRX/TX to migrate from.
+	IfaceRaw     map[string]netCounters `json:"iface_raw"`
+	LastRawRX    uint64                 `json:"last_raw_rx"` // summed raw counters, kept for state-file compatibility
+	LastRawTX    uint64                 `json:"last_raw_tx"`
+	LifeRX       uint64                 `json:"life_rx"`
+	LifeTX       uint64                 `json:"life_tx"`
+	SeedBytes    float64                `json:"seed_bytes"` // initial used for the current cycle
+	NextReset    string                 `json:"next_reset"` // effective next reset moment (dtLayout)
+	CfgNextReset string                 `json:"cfg_next_reset"`
+	CycleStartRX uint64                 `json:"cycle_start_rx"`
+	CycleStartTX uint64                 `json:"cycle_start_tx"`
+	DayKey       string                 `json:"day_key"`      // local date ("2006-01-02") the day baseline belongs to
+	DayStartRX   uint64                 `json:"day_start_rx"` // LifeRX at the first sample of DayKey
+	DayStartTX   uint64                 `json:"day_start_tx"` // LifeTX at the first sample of DayKey
 
 	// ResetAdvanced is set by sample() when a rollover pushed
 	// NextReset forward; the runner persists it to the config.
@@ -151,39 +161,97 @@ func loadState(path string) (*agentState, error) {
 // sample takes one measurement: updates lifetime counters, cycle
 // rollover, CPU history and the per-minute sample ring.
 func (a *agentState) sample(cfg *ClientConfig, now time.Time) {
-	dev := readNetDev()
+	a.sampleFrom(cfg, now, readNetDev(), readBootID())
+}
+
+// sampleFrom is sample with the /proc inputs injected, for tests.
+//
+// Traffic accounting is per interface: the counted set is the
+// configured interface list (or the auto-resolved set), and each
+// interface's delta is computed against its own stored baseline
+// (IfaceRaw), then summed into the lifetime counters. The lifetime
+// / cycle / day totals themselves are interface-agnostic, so
+// widening the counted set (e.g. "auto" -> "eth0,eth1" on a dual-NIC
+// box) continues from the stored totals with no jump: interfaces
+// already counted keep counting from their baseline, newly added
+// ones are baselined at their current counters and only contribute
+// from the next sample on.
+func (a *agentState) sampleFrom(cfg *ClientConfig, now time.Time, dev map[string]netCounters, boot string) {
 	ifaces := pickInterfaces(cfg, dev)
-	raw := sumCounters(dev, ifaces)
 
-	// interface set changed (e.g. default route moved): re-baseline raw
-	// counters so the delta is not garbage.
-	if !sameStrings(ifaces, a.Ifaces) {
-		a.Ifaces = ifaces
-		a.LastRawRX, a.LastRawTX = raw.RX, raw.TX
-	}
-
-	boot := readBootID()
-	if boot != "" && a.BootID != "" && boot != a.BootID {
-		// rebooted: counters restarted at zero, the whole current
-		// counter value is the delta since boot.
-		a.LifeRX += raw.RX
-		a.LifeTX += raw.TX
-	} else {
-		if raw.RX >= a.LastRawRX {
-			a.LifeRX += raw.RX - a.LastRawRX
-		} else {
-			a.LifeRX += raw.RX // counter reset without reboot
-		}
-		if raw.TX >= a.LastRawTX {
-			a.LifeTX += raw.TX - a.LastRawTX
-		} else {
-			a.LifeTX += raw.TX
+	if a.IfaceRaw == nil {
+		// State file from before per-interface baselines: it only
+		// has the summed LastRawRX/TX. If exactly one interface was
+		// counted, that sum is that interface's baseline and
+		// counting continues seamlessly (including for a config
+		// that now lists it among several). If several were summed
+		// (auto fallback) the sum cannot be split, so every
+		// interface re-baselines at its current counters and this
+		// one sample counts 0 — no spike, at most one interval lost.
+		a.IfaceRaw = map[string]netCounters{}
+		if len(a.Ifaces) == 1 {
+			a.IfaceRaw[a.Ifaces[0]] = netCounters{RX: a.LastRawRX, TX: a.LastRawTX}
 		}
 	}
+
+	bootChanged := boot != "" && a.BootID != "" && boot != a.BootID
+
+	// Drop baselines of interfaces no longer counted, so one that
+	// is removed and later re-added starts from a fresh baseline
+	// instead of diffing against a stale one.
+	counted := make(map[string]bool, len(ifaces))
+	for _, name := range ifaces {
+		counted[name] = true
+	}
+	for name := range a.IfaceRaw {
+		if !counted[name] {
+			delete(a.IfaceRaw, name)
+		}
+	}
+
+	var rawSum netCounters
+	for _, name := range ifaces {
+		cur, ok := dev[name]
+		if !ok {
+			// Configured but absent from /proc/net/dev: counts as
+			// unchanged this sample; its baseline is kept so its
+			// return diffs against where it left off. Across a
+			// reboot the old baseline is meaningless, so drop it
+			// and let the return be a fresh first sighting.
+			if bootChanged {
+				delete(a.IfaceRaw, name)
+			}
+			continue
+		}
+		rawSum.RX += cur.RX
+		rawSum.TX += cur.TX
+		if prev, seen := a.IfaceRaw[name]; seen {
+			if bootChanged {
+				// Rebooted: counters restarted at zero, the whole
+				// current value is the delta since boot.
+				a.LifeRX += cur.RX
+				a.LifeTX += cur.TX
+			} else {
+				// A counter going backwards (interface recreated,
+				// wrap) contributes 0 for that direction this
+				// sample; the baseline below still updates.
+				if cur.RX >= prev.RX {
+					a.LifeRX += cur.RX - prev.RX
+				}
+				if cur.TX >= prev.TX {
+					a.LifeTX += cur.TX - prev.TX
+				}
+			}
+		}
+		// First sighting of an interface: baseline only, so its
+		// cumulative-since-boot counters never land as a spike.
+		a.IfaceRaw[name] = cur
+	}
+	a.Ifaces = ifaces
+	a.LastRawRX, a.LastRawTX = rawSum.RX, rawSum.TX
 	if boot != "" {
 		a.BootID = boot
 	}
-	a.LastRawRX, a.LastRawTX = raw.RX, raw.TX
 
 	// Day accounting: baseline the lifetime counters at the first
 	// sample of each local day; "today" is the delta since then.
@@ -253,22 +321,6 @@ func (a *agentState) sample(cfg *ClientConfig, now time.Time) {
 	if len(a.Samples) > keepS {
 		a.Samples = a.Samples[len(a.Samples)-keepS:]
 	}
-}
-
-func sameStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	set := map[string]bool{}
-	for _, s := range a {
-		set[s] = true
-	}
-	for _, s := range b {
-		if !set[s] {
-			return false
-		}
-	}
-	return true
 }
 
 func (a *agentState) buildReport(cfg *ClientConfig, now time.Time) Report {
@@ -459,12 +511,18 @@ func runAgent(ctx context.Context, cfg ClientConfig, stateFile string, status *a
 		state = &agentState{
 			BootID:    readBootID(),
 			SeedBytes: cfg.InitialUsedG * bytesPerG,
+			IfaceRaw:  map[string]netCounters{},
 		}
 		dev := readNetDev()
 		ifaces := pickInterfaces(&cfg, dev)
-		raw := sumCounters(dev, ifaces)
 		state.Ifaces = ifaces
-		state.LastRawRX, state.LastRawTX = raw.RX, raw.TX
+		for _, name := range ifaces {
+			if cur, ok := dev[name]; ok {
+				state.IfaceRaw[name] = cur
+				state.LastRawRX += cur.RX
+				state.LastRawTX += cur.TX
+			}
+		}
 		if total, idle, ok := readCPUTimes(); ok {
 			state.LastCPUTotal, state.LastCPUIdle = total, idle
 		}

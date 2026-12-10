@@ -89,7 +89,7 @@ type ClientConfig struct {
 	Expiry            string  `json:"expiry"`     // "YYYY-MM-DD HH:MM" local; "" = none
 	InitialUsedG      float64 `json:"initial_used_g"`
 	TrafficMode       string  `json:"traffic_mode"`
-	Interface         string  `json:"interface"`
+	Interface         string  `json:"interface"` // "auto", one interface name, or a comma-separated list to sum (e.g. "eth0,eth1")
 	SampleIntervalSec int     `json:"sample_interval_sec"`
 	ReportIntervalSec int     `json:"report_interval_sec"`
 
@@ -133,6 +133,12 @@ func (c *AppConfig) applyDefaults() {
 	if c.Client.Interface == "" {
 		c.Client.Interface = "auto"
 	}
+	// Normalize an explicit interface list (" eth0 , eth1 ") to its
+	// canonical comma-joined form. An invalid value is left as-is;
+	// loadAppConfig / the WebUI reject it with a clear error.
+	if names, auto, err := parseInterfaceSetting(c.Client.Interface); err == nil && !auto {
+		c.Client.Interface = strings.Join(names, ",")
+	}
 	// Normalize the two datetimes to the canonical minute-precision
 	// format; an unparseable non-empty value is dropped.
 	if c.Client.NextReset != "" {
@@ -164,6 +170,9 @@ func loadAppConfig(path string) (*AppConfig, error) {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	c.applyDefaults()
+	if err := validateInterfaceSetting(c.Client.Interface); err != nil {
+		return nil, fmt.Errorf("parse %s: client.%w", path, err)
+	}
 	return &c, nil
 }
 

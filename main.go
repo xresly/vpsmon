@@ -26,7 +26,7 @@ import (
 	"syscall"
 )
 
-const version = "1.9.0"
+const version = "1.9.1"
 
 // bytesPerG — all traffic figures in config, reports and the
 // dashboard are in G (1 G = 1024^3 bytes).
@@ -110,7 +110,7 @@ func runDaemon(args []string) {
 
 func runInit(args []string) {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
-	var cfgPath, username, password, ingest, api string
+	var cfgPath, username, password, ingest, api, iface string
 	var port int
 	var force bool
 	fs.StringVar(&cfgPath, "config", "/etc/vpsmon/config.json", "config path")
@@ -119,8 +119,14 @@ func runInit(args []string) {
 	fs.StringVar(&password, "password", "", "panel password (empty = generate)")
 	fs.StringVar(&ingest, "ingest-token", "", "ingest token (empty = generate)")
 	fs.StringVar(&api, "api-token", "", "api token (empty = generate)")
+	fs.StringVar(&iface, "interface", "auto", "client traffic interface: auto, one name, or comma-separated list to sum (e.g. eth0,eth1)")
 	fs.BoolVar(&force, "force", false, "overwrite existing config")
 	_ = fs.Parse(args)
+
+	if err := validateInterfaceSetting(iface); err != nil {
+		fmt.Fprintln(os.Stderr, "vpsmon init:", err)
+		os.Exit(1)
+	}
 
 	if _, err := os.Stat(cfgPath); err == nil && !force {
 		fmt.Fprintf(os.Stderr, "vpsmon init: %s 已存在（用 -force 覆盖）\n", cfgPath)
@@ -146,6 +152,7 @@ func runInit(args []string) {
 	cfg.Web.Password = hash
 	cfg.Web.APIToken = api
 	cfg.Server.IngestToken = ingest
+	cfg.Client.Interface = iface
 	cfg.applyDefaults()
 	if err := cfg.save(cfgPath); err != nil {
 		fmt.Fprintln(os.Stderr, "vpsmon init:", err)

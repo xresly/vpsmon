@@ -311,6 +311,10 @@ func (a *App) handleClient(w http.ResponseWriter, r *http.Request) {
 		c.InitialUsedG = fFloat(r, "initial_used_g", c.InitialUsedG)
 		c.TrafficMode = fStr(r, "traffic_mode", c.TrafficMode)
 		c.Interface = fStr(r, "interface", c.Interface)
+		if err := validateInterfaceSetting(c.Interface); err != nil {
+			http.Error(w, "保存失败: "+err.Error(), http.StatusBadRequest)
+			return
+		}
 		c.SampleIntervalSec = fInt(r, "sample_interval_sec", c.SampleIntervalSec)
 		c.ReportIntervalSec = fInt(r, "report_interval_sec", c.ReportIntervalSec)
 		c.ChainEnabled = fBool(r, "chain_enabled")
