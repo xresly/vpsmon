@@ -56,6 +56,20 @@ var funcMap = template.FuncMap{
 		}
 		return *p
 	},
+	// daysUntil returns whole calendar days from today to a stored
+	// datetime ("2006-01-02 15:04"), or nil when unset/unparseable.
+	// Same calendar-day convention as the expiry DaysLeft.
+	"daysUntil": func(s string) *int {
+		t, ok := parseDateTime(s)
+		if !ok {
+			return nil
+		}
+		now := time.Now()
+		day := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, now.Location())
+		today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+		d := int(day.Sub(today).Hours() / 24)
+		return &d
+	},
 	"ago": func(t time.Time) string {
 		if t.IsZero() {
 			return "-"
@@ -232,7 +246,7 @@ var dashTmpl = template.Must(template.New("dash").Funcs(funcMap).Parse(`
 <div class="meter"><span>磁盘</span><span class="bar"><i style="width:{{printf "%.0f" .Report.DiskPct}}%" class="{{if gt .Report.DiskPct 95.0}}bad{{else if gt .Report.DiskPct 80.0}}warn{{end}}"></i></span><span class="mv">{{pct .Report.DiskPct}}</span></div>
 </div>
 <div class="nfoot">
-<span>下次重置 <b>{{if .Report.Traffic.NextReset}}{{.Report.Traffic.NextReset}}{{else}}-{{end}}</b></span>
+<span>下次重置 <b>{{if .Report.Traffic.NextReset}}{{.Report.Traffic.NextReset}}{{else}}-{{end}}</b>{{with daysUntil .Report.Traffic.NextReset}}<span class="badge">剩 {{.}} 天</span>{{end}}</span>
 <span>到期 <b>{{if .Report.Traffic.Expiry}}{{.Report.Traffic.Expiry}}{{else}}-{{end}}</b>{{if .Report.Traffic.DaysLeft}}<span class="badge {{if le (dle .Report.Traffic.DaysLeft) 7}}badb{{else if le (dle .Report.Traffic.DaysLeft) 30}}warnb{{end}}">剩 {{dle .Report.Traffic.DaysLeft}} 天</span>{{end}}</span>
 <span>汇报 <b>{{ago .ReceivedAt}}</b></span>
 <span>内存 <b>{{gu .Report.MemUsedG}} / {{gu .Report.MemTotalG}}</b></span>
