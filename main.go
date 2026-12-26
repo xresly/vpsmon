@@ -21,12 +21,13 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 )
 
-const version = "1.9.2"
+const version = "1.9.3"
 
 // bytesPerG — all traffic figures in config, reports and the
 // dashboard are in G (1 G = 1024^3 bytes).
@@ -195,7 +196,12 @@ func runResetPass(args []string) {
 		fmt.Fprintln(os.Stderr, "vpsmon resetpass:", err)
 		os.Exit(1)
 	}
-	fmt.Printf("已更新面板凭据（用户 %s）。若服务正在运行，执行 systemctl restart vpsmon 生效。\n", cfg.Web.Username)
+	// Login sessions are permanent and persisted; a shell-side
+	// credential reset revokes all of them (effective on restart).
+	if cfg.StateFile != "" {
+		_ = removeFileIfExists(filepath.Join(filepath.Dir(cfg.StateFile), "sessions.json"))
+	}
+	fmt.Printf("已更新面板凭据（用户 %s），原有登录会话已全部撤销。若服务正在运行，执行 systemctl restart vpsmon 生效。\n", cfg.Web.Username)
 }
 
 // ---------- interactive menu (like x-ui) ----------

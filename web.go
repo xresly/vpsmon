@@ -31,6 +31,22 @@ func (a *App) routes() http.Handler {
 
 // ---------- auth ----------
 
+// sessionCookieMaxAge is effectively permanent: browsers clamp
+// cookie lifetimes to 400 days, and requireAuth re-issues the
+// cookie on every authenticated request, so the clamp window
+// keeps sliding forward as long as the panel is visited.
+const sessionCookieMaxAge = 10 * 365 * 24 * 3600
+
+func setSessionCookie(w http.ResponseWriter, sid string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     "vpsmon_session",
+		Value:    sid,
+		Path:     "/",
+		MaxAge:   sessionCookieMaxAge,
+		HttpOnly: true,
+	})
+}
+
 func (a *App) currentSession(r *http.Request) *session {
 	c, err := r.Cookie("vpsmon_session")
 	if err != nil {
@@ -39,7 +55,7 @@ func (a *App) currentSession(r *http.Request) *session {
 	a.mu.RLock()
 	s, ok := a.sessions[c.Value]
 	a.mu.RUnlock()
-	if !ok || time.Now().After(s.Expires) {
+	if !ok {
 		return nil
 	}
 	return s
@@ -57,6 +73,13 @@ func (a *App) requireAuth(h http.HandlerFunc) http.HandlerFunc {
 		if a.currentSession(r) == nil {
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
+		}
+		// Slide the cookie's browser-side lifetime forward (see
+		// sessionCookieMaxAge). Logout clears it instead.
+		if r.URL.Path != "/logout" {
+			if c, err := r.Cookie("vpsmon_session"); err == nil {
+				setSessionCookie(w, c.Value)
+			}
 		}
 		h(w, r)
 	}
@@ -115,17 +138,9 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sid := randomTokenHex(32)
-		s := &session{Username: user, CSRF: randomTokenHex(16), Expires: time.Now().Add(7 * 24 * time.Hour)}
-		a.mu.Lock()
-		a.sessions[sid] = s
-		a.mu.Unlock()
-		http.SetCookie(w, &http.Cookie{
-			Name:     "vpsmon_session",
-			Value:    sid,
-			Path:     "/",
-			MaxAge:   7 * 24 * 3600,
-			HttpOnly: true,
-		})
+		s := &session{Username: user, CSRF: randomTokenHex(16), CreatedAt: time.Now()}
+		a.addSession(sid, s)
+		setSessionCookie(w, sid)
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
@@ -142,9 +157,7 @@ func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if c, err := r.Cookie("vpsmon_session"); err == nil {
-		a.mu.Lock()
-		delete(a.sessions, c.Value)
-		a.mu.Unlock()
+		a.deleteSession(c.Value)
 	}
 	http.SetCookie(w, &http.Cookie{Name: "vpsmon_session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
@@ -434,6 +447,7 @@ func (a *App) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		nc := *cfg
 		nc.Web.Username = fStr(r, "username", nc.Web.Username)
+		credentialChanged := nc.Web.Username != cfg.Web.Username
 		if pw := r.FormValue("new_password"); pw != "" {
 			if pw != r.FormValue("new_password2") {
 				renderSettings(w, s, settingsData{Cfg: nc.Web, Error: "两次输入的新密码不一致"})
@@ -445,6 +459,7 @@ func (a *App) handleSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			nc.Web.Password = h
+			credentialChanged = true
 		}
 		if v := strings.TrimSpace(r.FormValue("api_token")); v != "" {
 			nc.Web.APIToken = v
@@ -457,6 +472,15 @@ func (a *App) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if err := a.updateCfg(&nc); err != nil {
 			http.Error(w, "保存失败: "+err.Error(), http.StatusInternalServerError)
 			return
+		}
+		if credentialChanged {
+			// Sessions are permanent, so a credential change must
+			// revoke every other login; this one stays signed in.
+			keep := ""
+			if c, err := r.Cookie("vpsmon_session"); err == nil {
+				keep = c.Value
+			}
+			a.revokeOtherSessions(keep, nc.Web.Username)
 		}
 		newTLS := nc.Web.TLSCert != "" && nc.Web.TLSKey != ""
 		if nc.Web.Port != oldPort || newTLS != oldTLS {

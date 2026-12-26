@@ -114,10 +114,17 @@ func (s *nodeStore) snapshot() []*nodeEntry {
 
 // ---------- sessions ----------
 
+// Login sessions never expire: a session stays valid until an
+// explicit logout, or a password/username change (which revokes
+// every other session; `vpsmon resetpass` revokes all of them).
+// They are persisted next to the state file so a service restart
+// does not log anyone out either. The cookie carries a far-future
+// MaxAge and is re-issued on every authenticated request, which
+// keeps it inside browsers' 400-day cookie cap indefinitely.
 type session struct {
-	Username string
-	CSRF     string
-	Expires  time.Time
+	Username  string    `json:"username"`
+	CSRF      string    `json:"csrf"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // ---------- the application ----------
@@ -128,10 +135,11 @@ type App struct {
 	mu  sync.RWMutex
 	cfg *AppConfig
 
-	store    *nodeStore
-	sessions map[string]*session
-	failsMu  sync.Mutex
-	fails    map[string][]time.Time // login failures per IP
+	store       *nodeStore
+	sessions    map[string]*session
+	sessionFile string // persistence path; "" = in-memory only
+	failsMu     sync.Mutex
+	fails       map[string][]time.Time // login failures per IP
 
 	agentMu     sync.Mutex
 	agent       *agentStatus
@@ -173,8 +181,85 @@ func newApp(cfgPath string, cfg *AppConfig) *App {
 		a.store.setFile(filepath.Join(dir, "server-nodes.json"))
 		a.chainFile = filepath.Join(dir, "chain-session.json")
 		a.loadChainSessions()
+		a.sessionFile = filepath.Join(dir, "sessions.json")
+		a.loadSessions()
 	}
 	return a
+}
+
+// loadSessions restores persisted login sessions at boot. Entries
+// without a CSRF token are skipped as corrupt.
+func (a *App) loadSessions() {
+	if a.sessionFile == "" {
+		return
+	}
+	b, err := os.ReadFile(a.sessionFile)
+	if err != nil {
+		return
+	}
+	var saved map[string]*session
+	if json.Unmarshal(b, &saved) != nil {
+		return
+	}
+	for sid, s := range saved {
+		if sid == "" || s == nil || s.CSRF == "" {
+			continue
+		}
+		a.sessions[sid] = s
+	}
+	if len(a.sessions) > 0 {
+		log.Printf("vpsmon: restored %d login session(s)", len(a.sessions))
+	}
+}
+
+// saveSessionsLocked persists the whole session set atomically;
+// the caller must hold a.mu (write lock). The file holds live
+// session tokens, so it is 0600 like the config.
+func (a *App) saveSessionsLocked() {
+	if a.sessionFile == "" {
+		return
+	}
+	b, err := json.Marshal(a.sessions)
+	if err != nil {
+		return
+	}
+	tmp := a.sessionFile + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err == nil {
+		_ = os.Rename(tmp, a.sessionFile)
+	}
+}
+
+func (a *App) addSession(sid string, s *session) {
+	a.mu.Lock()
+	a.sessions[sid] = s
+	a.saveSessionsLocked()
+	a.mu.Unlock()
+}
+
+func (a *App) deleteSession(sid string) {
+	a.mu.Lock()
+	if _, ok := a.sessions[sid]; ok {
+		delete(a.sessions, sid)
+		a.saveSessionsLocked()
+	}
+	a.mu.Unlock()
+}
+
+// revokeOtherSessions drops every session except keepSID and
+// renames the kept one. Used after a password/username change so
+// a permanent session cannot outlive the credential it came from.
+func (a *App) revokeOtherSessions(keepSID, username string) {
+	a.mu.Lock()
+	for sid := range a.sessions {
+		if sid != keepSID {
+			delete(a.sessions, sid)
+		}
+	}
+	if s, ok := a.sessions[keepSID]; ok {
+		s.Username = username
+	}
+	a.saveSessionsLocked()
+	a.mu.Unlock()
 }
 
 func (a *App) getCfg() *AppConfig {
